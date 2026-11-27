@@ -176,7 +176,7 @@ perf_compare labels:["改前","改后"]
 | `PdhGetFormattedCounterArrayA` | **可用**（老记录说必崩是误判）：崩因是①第一步传了 `&buf` ②第二步又传了 `&buf`（多一层间接） |
 | 一条通配符 + 数组读 + 求和（**采用**） | `\GPU Engine(*engtype_3D)\Utilization Percentage`，与 typeperf / 任务管理器同口径 |
 
-实现要点（`perfcore.fl` 的 `gpu_util_fresh()`）：
+实现要点（[`apps/perfcore.fl`](https://github.com/LinLVEO/FLINT_CHAN/blob/main/apps/perfcore.fl) 的 `gpu_util_fresh()`）：
 
 - **独立 query**，不复用引擎自己的显存 query——复用 + 条件 collect 会**阻塞挂死**（实测）
 - 采样按**时间**控制（每 5 s 一次），不按轮数：`perf_trace` 会把 interval 降到 250 ms，按轮数会变成每 1.25 s 花 120 ms
@@ -268,7 +268,7 @@ GPU 显存（PDH）        = 622~638MB vs  HwBridge 报 539MB 口径不同（一
 | 原生引擎 | 结束 `perfcore` 进程即可（插件会按需重启）；永久停用就注掉插件 |
 | 自动日志 | `autoLogEnabled: false` |
 | 采样落盘 | `dir: ''` |
-| 编译回滚 | `engine\perfcore.exe.bak-*` 与 `E:\FLINT-lab\apps\perfcore.fl.bak-*` |
+| 编译回滚 | 二进制有 `engine\perfcore.exe.bak-*`；源码以 [`FLINT_CHAN/apps/perfcore.fl`](https://github.com/LinLVEO/FLINT_CHAN/blob/main/apps/perfcore.fl) 为准 |
 
 ---
 
@@ -298,10 +298,11 @@ dsh-perf/
 ## 十四、开发
 
 ```powershell
-# 引擎（FLINT_CHAN）
-cd E:\FLINT-lab\apps
+# 引擎（FLINT_CHAN 语言；源码在 FLINT_CHAN 仓库）
+# https://github.com/LinLVEO/FLINT_CHAN/blob/main/apps/perfcore.fl
+cd <FLINT_CHAN 仓库>\apps
 hlc.exe perfcore.fl                 # → perfcore.exe（纯自产机器码 PE）
-copy perfcore.exe E:\dsh-plugins\dsh-perf\engine\
+copy perfcore.exe <插件目录>\engine\
 
 # 前端/Host 改动
 # · lib\client.js  → 刷新页面即可
