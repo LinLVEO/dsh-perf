@@ -3,7 +3,44 @@
 > 给 DSH 装一台体检仪器：**进程级 / 系统级 / 硬件级三层采样**，agent 用 `perf_*` 工具直接查，
 > 人看侧栏页签，脚本 `POST /perf/*` 拿同一份数据。
 
-`v1.0.0` ｜ Windows x64 ｜ **零运行时依赖**（引擎是原生 exe）｜ 常驻开销 ~40 MB / 1.4% 单核
+`v1.0.0` ｜ Windows x64 ｜ **零运行时依赖**（引擎是原生 exe）｜ 常驻 ~40 MB / 约 2% 单核
+
+---
+
+## 30 秒速览
+
+**是什么** — 三层采样：进程内（事件循环延迟、工具与每轮开销归因）、进程级（185 个进程 × 8 维度，直查 Win32）、硬件级（温度 / 功耗 / 显存 / GPU 利用率）。
+
+**谁在用** — agent 调 9 个 `perf_*` 工具；人看侧栏页签；脚本打 `POST /perf/*`。三者同一份数据。
+
+**它回答什么**
+
+| 你说 | 它给 |
+|---|---|
+| 怎么这么卡 | 这轮慢在模型还是工具（`perf_turns`） |
+| 谁在吃资源 | 全机进程排名 + 父 PID（`perf_procs`） |
+| 改完省了没 | 两版硬碰硬（`perf_trace` + `perf_compare`） |
+| GPU 在干什么 | 温度 / 功耗 / 利用率 / 显存（`perf_procs` 的 `hw` 段） |
+
+**装**
+
+```powershell
+# 方式一：DSH 插件页 → Add plugin → 选本目录
+# 方式二：从仓库装
+dsh plugin --profile web add https://github.com/LinLVEO/dsh-perf/archive/refs/heads/main.tar.gz
+# 方式三：npm（待发布）
+dsh plugin --profile web add dsh-perf
+```
+
+**体积真相（别被 31 KB 误导）**
+
+| 组成 | 体积 | 谁写的 |
+|---|---|---|
+| 采集引擎 `perfcore.exe` | **31 KB** | FLINT_CHAN（纯机器码，零运行时） |
+| 硬件桥 `HwBridge.dll` | **5.9 MB** | C# + LibreHardwareMonitor（第三方，压不掉） |
+| 整个安装包 | 6.1 MB | |
+
+**代价** — 常驻 39 MB / 约 2% 单核；CPU 温度需提权；只支持 Windows x64；磁盘 IO 与网络吞吐刻意不采。
 
 ---
 
