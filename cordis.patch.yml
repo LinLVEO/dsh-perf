@@ -1,0 +1,31 @@
+# dsh-perf 组合包 patch 层：自激活（安装后无需手改 profile）。
+#
+# 跑开销很大的任务前，建议先把 tickMs 压到 1000（默认）并保持重活只在主会话，
+# 保证采样点和操作能对齐；排查完把插件行注掉即可，不留任何配置痕迹。
+- insert:
+    - id: perf-probe
+      name: 'dsh-perf'
+      config:
+        # 采样间隔（毫秒）。250 以下会自己变成开销源。
+        tickMs: 1000
+        # 序列保留秒数（= 点数），900 = 近 15 分钟。
+        retainSec: 900
+        # 超过多少毫秒算慢工具，进「慢事件」榜。
+        slowToolMs: 800
+        # 每个工具保留多少个耗时样本（分位如实算，不做近似）。
+        maxSamples: 1000
+        # JSONL 落盘目录；空串 = 不落盘（默认关，C 盘紧）。
+        dir: ''
+        # >0 时事件循环 p99 超阈值打一条宿主日志（30 秒最多一条）。
+        warnElP99Ms: 0
+        # 常驻引擎采样间隔（毫秒）。500 = 25.9MB / 约 2.5% 单核；250 更细但约 5%。
+        engineIntervalMs: 500
+        # 自动日志：任一进程 CPU 或工作集超阈值时自己写 CSV 到 tmp\logs-auto
+        # （写之前会检查该 PID 是否正被 perf_trace 记录，是就跳过，避免重复）
+        autoLogEnabled: true
+        autoLogCpuPct: 60
+        autoLogMemMb: 2000
+        autoLogHoldSec: 5
+        autoLogDurationSec: 20
+        # tmp\logs-* 保留天数，超期自动删除
+        retentionDays: 7

@@ -1,0 +1,316 @@
+# dsh-perf — DeepSeek Harness 性能侦测台
+
+> 给 DSH 装一台体检仪器：**进程级 / 系统级 / 硬件级三层采样**，agent 用 `perf_*` 工具直接查，
+> 人看侧栏页签，脚本 `POST /perf/*` 拿同一份数据。
+
+`v1.0.0` ｜ Windows x64 ｜ **零运行时依赖**（引擎是原生 exe）｜ 常驻开销 ~40 MB / 1.4% 单核
+
+---
+
+## 一、它回答四类问题
+
+| 问题 | 谁答 |
+|---|---|
+| 「今天怎么这么卡？」——是模型慢、工具慢，还是别的程序在吃资源 | `perf_turns` → `perf_procs` |
+| 「这个工具为什么老超时？」——具体哪一次、多重、哪个会话 | `perf_slow` |
+| 「改完到底省了多少？」——同场景两版硬碰硬 | `perf_trace` + label → `perf_compare` |
+| 「机器热不热、GPU 在干什么？」 | `perf_procs` 的 `hw` 段 |
+
+---
+
+## 二、三层数据来源（这是可信度的基础）
+
+| 层 | 采集者 | 手段 | 刷新 |
+|---|---|---|---|
+| **进程内** | 插件自己（Node） | `perf_hooks` 事件循环延迟、`process.memoryUsage`、句柄计数、工具/轮次事件 | `tickMs`（默认 1000 ms） |
+| **进程级 / 系统级** | `engine\perfcore.exe`（FLINT_CHAN 写的 **31 KB** 原生 exe） | `CreateToolhelp32Snapshot` + `GetProcessTimes` + `psapi` + `GetSystemTimes` | 1000 ms，单轮扫描 **16 ms** |
+| **硬件级** | `engine\HwBridge.dll`（LibreHardwareMonitor 编成的原生 DLL）+ PDH | ADL / PDH 计数器 / Ring0 MSR（需提权） | 同引擎 |
+
+为什么不用 Node 自己去 `wmic` / `tasklist`：**那会让被测对象变成测量者本身**——起子进程测开销，测出来的开销就是你自己。
+所以进程级数据全部走一个常驻原生引擎，插件只读它落盘的快照。
+
+---
+
+## 三、能力矩阵
+
+| 指标 | 可用 | 来源 | 备注 |
+|---|---|---|---|
+| 每进程 CPU%（单核 / 0.001% 精度） | ✅ | toolhelp32 + GetProcessTimes 差分 | 185 个进程，8 个维度 |
+| 每进程 工作集 / 私有字节 / 句柄 / 线程 / 父 PID | ✅ | psapi + kernel32 | |
+| 全机 CPU% / 核数 / 内存 / C 盘 | ✅ | GetSystemTimes / GlobalMemoryStatusEx / GetDiskFreeSpace | 与真值逐位对上 |
+| 事件循环延迟 p50 / p99 / max、定时器漂移 | ✅ | `perf_hooks.monitorEventLoopDelay` | 本进程视角 |
+| 每轮 wallMs = toolMs + modelMs | ✅ | 订阅 `turn/*` `tool/call` 事件 | 判断「慢在模型还是工具」 |
+| 每工具耗时 p50 / p90 / p99 / 失败数 | ✅ | 同上 | |
+| GPU 温度 / 功耗 / 显存 | ✅ | HwBridge（LHM） + PDH 显存计数器 | |
+| **GPU 利用率** | ✅ | **PDH 数组式计数器**（见 §七） | 口径同任务管理器 |
+| CPU 温度 / 频率 / 功耗 | ⚠️ | Ring0 MSR | **需提权**，普通权限恒为 0 |
+| 磁盘 IO / 网络吞吐 | ❌ | — | 刻意不采，避免污染测量 |
+| FPS | ⚠️ | PresentMon/RTSS 通道 | 未启用（只在跑游戏时有意义） |
+
+---
+
+## 四、安装
+
+### 方式 A：作为 bundle 装（推荐）
+
+```powershell
+# 在 DSH 桌面端「插件」页选本地 bundle，或：
+dsh plugin --profile web add <本目录>
+```
+
+`package.json` 里的 `dsh.bundle.patch` 指向 `cordis.patch.yml`，装好即自动接管配置。
+
+### 方式 B：目录链接 + 配置注入（开发/自用）
+
+```powershell
+# 1) 把插件目录链进 profile
+New-Item -ItemType Junction `
+  "C:\Users\<你>\.dsh\profiles\desktop\node_modules\dsh-perf" `
+  -Target "E:\dsh-plugins\dsh-perf"
+
+# 2) 在 profile 的 cordis.patch.yml 里追加
+# - insert:
+#     - id: perf-probe
+#       name: 'dsh-perf'
+#       config:
+#         tickMs: 1000
+#         engineIntervalMs: 500
+```
+
+改完 **保存即热重载**（配置层面）。⚠️ 但改动 `host.js` 这类 Host 模块代码，**必须重启 dsh web** 才生效——热重载只认配置变化。
+
+### 配置项（`cordis.patch.yml` 的 `config`）
+
+| 键 | 默认 | 作用 |
+|---|---|---|
+| `tickMs` | `1000` | 进程内采样间隔（250 以下自身就成开销源） |
+| `retainSec` | `900` | 内存里保留多少秒序列（≈ 近 15 分钟） |
+| `maxSamples` | `1000` | 每个工具保留多少耗时样本（分位如实算，不近似） |
+| `slowToolMs` | `800` | `perf_slow` 的默认阈值 |
+| `turnWindow` | `20` | 快照里带多少条最近轮次 |
+| `engineIntervalMs` | `500` | 原生引擎写快照的间隔（500 ≈ 2% 单核；1000 ≈ 1.4%） |
+| `dir` | `''` | 非空则按天写 `perf-YYYYMMDD.jsonl`（**跨会话历史只靠它**） |
+| `warnElP99Ms` | `0` | >0 时事件循环 p99 超阈值写一条宿主日志（30 s 最多一条） |
+| `autoLogEnabled` | `true` | 某进程超阈值时自动写一段 CSV |
+| `autoLogCpuPct` / `autoLogMemMb` | `60` / `2000` | 自动日志的触发线 |
+| `autoLogHoldSec` / `autoLogDurationSec` | `5` / `20` | 持续多久算触发 / 单段最长 |
+| `retentionDays` | `7` | `tmp\logs-*` 保留天数，超期自动删 |
+
+---
+
+## 五、30 秒上手
+
+```text
+① 感觉卡        →  perf_turns            看这轮是工具慢还是模型慢
+② 谁在吃资源    →  perf_procs topN:10    全机进程排名（含父 PID）
+③ 某个工具超时  →  perf_slow minMs:500   具体哪次调用、哪个会话第几步
+④ 改完省没省    →  perf_mark("改前") → 改 → perf_mark("改后") → perf_series
+```
+
+做完一件重活想留证据：
+
+```text
+perf_reset                      # 清场
+perf_trace match:"DeepSeek" label:"改前" durationSec:20
+（改代码）
+perf_trace match:"DeepSeek" label:"改后" durationSec:20
+perf_compare labels:["改前","改后"]
+```
+
+---
+
+## 六、工具参考
+
+| 工具 | 何时用 | 关键参数 | 返回 |
+|---|---|---|---|
+| `perf_snapshot` | 任何性能话题的**起点**，先留基线 | `topN` `slowN` `turnWindow` | 进程 CPU（两种口径）、RSS/堆、事件循环 p50/p99/max、句柄、漂移、工具榜、最近轮次分解 |
+| `perf_procs` | 查「谁在吃 CPU/内存/句柄」 | `topN` `by: cpu\|mem\|handles` | 185 个进程 × 8 维度 + 全机合计 + **hw 硬件段** |
+| `perf_turns` | 一轮莫名很慢时，判断慢在哪 | `n` | 每轮 `wallMs = toolMs + modelMs` + 最贵工具 |
+| `perf_slow` | 工具超时/失败、找卡点 | `minMs` `n` | 慢调用列表（会话后 8 位 + 轮 + 步） |
+| `perf_series` | 看趋势、对齐操作前后、验内存泄漏 | `metric` `windowSec` `mode: max\|avg` | 按步长聚合的点序列 |
+| `perf_mark` | 开始做贵操作前打点 | `label` | 标记写入序列 |
+| `perf_trace` | 盯一个进程一段时间，留证据 | `match` `durationSec` `label` `format` | CSV/JSONL + CPU(min/avg/p95/max)、工作集首尾、句柄变化 |
+| `perf_compare` | 两版方案对比 | `labels` 或 `files` | 并排表格 + 相对第一份的差值 |
+| `perf_reset` | 实验前清场 | — | 清统计（采样序列保留） |
+
+> 另有 `POST /perf/debug` **端点**（不是工具）返回内部状态与当前配置，插件自身排查用。
+
+---
+
+## 七、给 agent 的触发清单
+
+工具描述里已写入这批触发词（`【何时用】…`），模型据此决定调用。人也可以按这张表判断「该不该让它用」。
+
+| 用户说的话 / 出现的现象 | 先调 | 期望得到 |
+|---|---|---|
+| 「卡」「好慢」「卡住了」「卡顿」 | `perf_turns` | 慢在工具还是模型 |
+| 「内存是不是涨了」「是不是泄漏」 | `perf_series rssMb/heapUsedMb` | 增长斜率 |
+| 「机器好吵」「风扇起飞」 | `perf_procs` | 谁在占 CPU |
+| 「XX 工具怎么老超时」 | `perf_slow` | 具体的慢调用 |
+| 「改完有没有快一点」 | `perf_mark` + `perf_series` | 前后差异 |
+| 「这两个方案哪个省」 | `perf_trace` ×2 + `perf_compare` | 硬数字对比 |
+| 「GPU 在干什么」「显存够吗」 | `perf_procs` 的 `hw` | 温度/功耗/利用率/显存 |
+| 「刚才那段为什么慢」 | `perf_turns` → `perf_slow` | 定位到具体轮与步 |
+
+**不要用它**：磁盘 IO / 网络吞吐 / 跨天历史（未落盘时）/ CPU 温度（未提权时）。
+
+---
+
+## 八、技术方案
+
+### 8.1 为什么引擎用 FLINT_CHAN 写，而不是 Node / C#
+
+| 方案 | 体积 | 运行时 | 为什么不选 |
+|---|---|---|---|
+| Node 子进程 | — | 自带 | 每次 spawn 要启动 V8，测出来的开销就是它自己 |
+| C# 自包含单文件 | 10 MB | 无 | 能跑，但为了几百行采集捆整个 .NET |
+| **FLC 原生 exe** | **31 KB** | **无** | 直接吐 x64 机器码 + 导入表，调 Win32 就是写 `api` 声明 |
+
+引擎单轮扫描 16 ms、常驻 40 MB。`host.js` 只做三件事：读引擎落盘的快照、订阅 DSH 事件、把数据拼成工具返回。
+
+### 8.2 GPU 利用率：三条路，两条是坑
+
+| 路线 | 结论 |
+|---|---|
+| ADL（`ADL2_OverdriveN_PerformanceStatus_Get`） | **不可信**：6 个 adapter 指向同一块卡（`\\.\DISPLAY1..6`），各报一个值且每次采样哪个有值都在变（实测 0/0/35/5/1/0），同刻 typeperf 真值 14% |
+| `PdhGetFormattedCounterArrayA` | **可用**（老记录说必崩是误判）：崩因是①第一步传了 `&buf` ②第二步又传了 `&buf`（多一层间接） |
+| 一条通配符 + 数组读 + 求和（**采用**） | `\GPU Engine(*engtype_3D)\Utilization Percentage`，与 typeperf / 任务管理器同口径 |
+
+实现要点（`perfcore.fl` 的 `gpu_util_fresh()`）：
+
+- **独立 query**，不复用引擎自己的显存 query——复用 + 条件 collect 会**阻塞挂死**（实测）
+- 采样按**时间**控制（每 5 s 一次），不按轮数：`perf_trace` 会把 interval 降到 250 ms，按轮数会变成每 1.25 s 花 120 ms
+- `hw.gpu_util` 是**整数百分比**，不是其它 hw 字段的 ×1000 定点
+
+### 8.3 两个实现级的坑（改引擎前必看）
+
+- **FLC 的指针是字节步进**（`int* +1` = 1 字节，不是 4 也不是 8）：PDH 项固定 24 B、`double` 在项内 +16 B
+- 数组式 PDH：第一步必须传 `0` 只收长度；第二步传 `buf` 本身，**不能再加 `&`**
+
+### 8.4 事件循环延迟怎么测
+
+`perf_hooks.monitorEventLoopDelay({ resolution })` 取 p50/p99/max。它反映的是**Node 事件循环被同步代码阻塞**的程度——
+比「进程 CPU%」更能解释「界面卡一下」。
+
+---
+
+## 九、数据口径与可信度
+
+| 字段 | 口径 | 常见误读 |
+|---|---|---|
+| `procCorePct` | **单核**百分比（1600% = 16 核跑满） | 别当全机占比 |
+| `sysPct` | 全机百分比（0~100） | |
+| `cpuMilli` | 0.001% 单位，避免 0.4% 被截断成 0 | |
+| `modelMs` | 差值（含排队、网络重试） | 不能当「模型推理耗时」 |
+| `hw.gpu_util` | 整数百分比，**PDH 口径** | LHM 同刻报过 58%（PDH 13%），已以 PDH 为准，LHM 原值留档 `gpu_load_lhm` |
+| `hw.mask` | 每一位标明该字段是否有值 | 为 0 的字段不是「0%」，是「拿不到」 |
+
+实测交叉验证（同一时刻，两个独立 API）：
+
+```
+Σ 各进程 cpu / 16 核 = 24.2%    vs    sys.cpu = 28%     差 3.7 个百分点
+GPU 利用率（PDH 求和）  = 13~16%  vs    typeperf 3D = 14.7~17.1%
+GPU 显存（PDH）        = 622~638MB vs  HwBridge 报 539MB 口径不同（一个是占用、一个是驱动视角）
+```
+
+---
+
+## 十、资源占用与真实体积账
+
+### 10.1 运行开销（实测，16 核 / 16 GB / RX 560）
+
+| 项 | 值 |
+|---|---|
+| `perfcore.exe` | 31 KB 二进制，常驻 **39 MB**，扫描 **16 ms/轮** |
+| 自耗（`engineIntervalMs=1000`） | **1.4% 单核** |
+| 自耗（默认 500） | ≈ **2% 单核** |
+| 自耗（250，`perf_trace` 场景） | 2.9%（引擎本身 2.5%） |
+| 插件自身（Host 半） | 每 tick p50 1 ms / p99 1 ms |
+
+### 10.2 体积账（别被「31 KB」误导）
+
+**31 KB 只是采集引擎，不是整个插件。** 完整安装后是 **6.1 MB**：
+
+| 组成 | 体积 | 谁写的 | 能压掉吗 |
+|---|---|---|---|
+| `engine\perfcore.exe` | **31 KB** | FLINT_CHAN | 已到底（纯机器码 + 导入表） |
+| `engine\perfcore-admin.exe` | 26 KB | FLINT_CHAN | 已到底 |
+| `host.js` + `lib\*.js` + `locale` | ~150 KB | JavaScript | 可再压 |
+| **`engine\HwBridge.dll`** | **5.9 MB** | **C# + LibreHardwareMonitor（第三方库）** | **不能**——除非自己写 Ring0 MSR、ADL、传感器枚举与型号表 |
+| 合计（npm 包，gzip） | **2.83 MB** | | |
+
+所以准确的表述是：
+
+- ✅ **零运行时依赖**：目标机不需要装 .NET / Node / Python，解压即跑
+- ✅ **采集引擎极小**：31 KB 干 185 进程 × 8 维度 + 系统级数据
+- ❌ **整个插件并不小**：99% 的体积来自那个第三方硬件桥，而它提供的是 CPU 温度/功耗/频率这类必须有厂商驱动或内核访问的数据
+
+如果想看到"真正的 31 KB 级插件"，就得砍掉硬件层——那正好说明**体积取决于你封装的库，而不取决于语言**。
+
+---
+
+## 十一、已知限制
+
+1. **CPU 温度 / 频率 / 功耗需要提权**（Ring0 MSR）。普通权限下 `hw.cpu_temp / cpu_clock / cpu_pwr` 恒为 0，GPU 与整机功耗照常。要这三项就跑 `engine\perfcore-admin.exe`（会弹 UAC）。
+2. **跨会话历史要开 `dir`**：默认只在内存里留 `retainSec`（900 s）的环形缓冲，进程结束即丢。
+3. **磁盘 IO / 网络吞吐不采**：需要驱动或子进程，会把测量污染。
+4. **GPU 利用率 5 s 刷新**：按时间控频的副作用（这是刻意的，避免自耗随采样频率放大）。
+5. **仅 Windows x64**：引擎直接用 Win32 API 与 PE 导入表。
+6. **引擎重启后首轮** `engine.wallMs` 会写成时间戳绝对值（第二轮起正常），已知小瑕疵。
+
+---
+
+## 十二、回退
+
+| 想退什么 | 怎么做 |
+|---|---|
+| 整个插件 | profile 的 `cordis.patch.yml` 注掉 `perf-probe` 行 + 删 `node_modules\dsh-perf` 链接 |
+| 原生引擎 | 结束 `perfcore` 进程即可（插件会按需重启）；永久停用就注掉插件 |
+| 自动日志 | `autoLogEnabled: false` |
+| 采样落盘 | `dir: ''` |
+| 编译回滚 | `engine\perfcore.exe.bak-*` 与 `E:\FLINT-lab\apps\perfcore.fl.bak-*` |
+
+---
+
+## 十三、目录结构
+
+```
+dsh-perf/
+  host.js                   Host 半：采集聚合 + /perf/* 端点 + 10 个工具 + 自动日志
+  lib/
+    client.js               前端页签（全 ASCII，避免编码问题）
+    collector.js            进程内指标（事件循环/CPU/内存/句柄）
+    aggregate.js            工具与轮次归因
+    trace-rows.js           trace 解析/统计纯函数（可离线测）
+  engine/
+    perfcore.exe            采集引擎（FLINT_CHAN 写的，31 KB，零运行时）
+    perfcore-admin.exe      提权版（读 CPU 温度/频率/功耗）
+    HwBridge.dll            硬件桥（LHM 编成的原生 DLL，必须与 exe 同目录）
+  scripts/selftest.mjs      离线自检（24 条断言，退出码 0/1）
+  locale/{zh,en}.json
+  cordis.patch.yml          配置补丁（bundle 入口）
+  docs/DETAIL.md            实现细节
+  tmp/                      运行时：快照 / 开关文件 / 日志（随插件目录清理）
+```
+
+---
+
+## 十四、开发
+
+```powershell
+# 引擎（FLINT_CHAN）
+cd E:\FLINT-lab\apps
+hlc.exe perfcore.fl                 # → perfcore.exe（纯自产机器码 PE）
+copy perfcore.exe E:\dsh-plugins\dsh-perf\engine\
+
+# 前端/Host 改动
+# · lib\client.js  → 刷新页面即可
+# · host.js        → 必须重启 dsh web（Host 模块已加载进内存，热重载不重新 import）
+
+# 自检
+node scripts\selftest.mjs           # 24 passed 才算过；退出码 1 = 有失败
+```
+
+---
+
+MIT License © `_Lin_chan`

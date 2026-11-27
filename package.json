@@ -1,0 +1,56 @@
+{
+  "name": "dsh-perf",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "DSH 性能侦测台：三层采样（进程内事件循环/工具与轮次开销归因、进程级 Win32 原生引擎、硬件温度功耗显存与 GPU 利用率），提供 9 个 perf_* 工具、侧栏页签与 POST /perf/* 端点；引擎为 FLINT_CHAN 写的 31KB 原生 exe，零运行时依赖。",
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "deepseek-harness-plugin",
+    "performance",
+    "profiling",
+    "profiler",
+    "windows",
+    "native",
+    "零依赖",
+    "性能"
+  ],
+  "license": "MIT",
+  "main": "host.js",
+  "exports": {
+    ".": "./host.js",
+    "./host.js": "./host.js",
+    "./client": "./lib/client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "host.js",
+    "lib/client.js",
+    "lib/collector.js",
+    "lib/aggregate.js",
+    "cordis.patch.yml",
+    "locale/en.json",
+    "locale/zh.json",
+    "docs/DETAIL.md",
+    "icon.svg",
+    "README.md",
+    "lib/trace-rows.js",
+    "scripts/selftest.mjs",
+    "engine/perfcore.exe",
+    "engine/perfcore-admin.exe",
+    "engine/HwBridge.dll"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": false
+    }
+  }
+}

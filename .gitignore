@@ -1,0 +1,19 @@
+# 运行时产物（插件自己生成，不入库）
+tmp/
+
+# 打包产物
+*.tgz
+
+# 重编/回退用的备份
+*.bak-*
+*.bak
+
+# 依赖与工具目录
+node_modules/
+.vscode/
+.idea/
+
+# 系统杂项
+Thumbs.db
+Desktop.ini
+.DS_Store
