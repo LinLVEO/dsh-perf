@@ -6,6 +6,34 @@
 
 ---
 
+## 2026-11-28 03:52 · **v0.1.1 发到 npm + dsh.so 已提交**（发布完成）
+
+### 结果
+
+| 渠道 | 状态 |
+|---|---|
+| **npm** | `@linlveo/dsh-perf@0.1.1` 已上架（17 文件 / 3.0 MB / 解包 5.79 MB，`latest` 指向 0.1.1） |
+| **dsh.so** | 格式检查全绿（`License detected: MIT`），安全扫描 **0 Critical / 6 Warnings / 4 Info**，已点 Submit → `✓ Submitted`，状态 **Declared（待维护者 merge 入库）** |
+| **GitHub** | https://github.com/LinLVEO/dsh-perf （`ec5047c`） |
+| 引擎源码 | https://github.com/LinLVEO/FLINT_CHAN/blob/main/apps/perfcore.fl |
+
+### 发布路上踩的四个坑（重发版时会再撞）
+
+1. **npm 发布必须在 TTY 里交互认证** —— 2FA 时 npm 会把 `auth/cli` 链接打成 `***`，agent 代跑（无 TTY）永远拿不到真实链接；必须用户在自己终端里跑 `npm publish`，浏览器弹出来完成安全密钥，终端出现 `+ @linlveo/dsh-perf@x.y.z` 才算成功。
+2. **只有安全密钥（WebAuthn）的账号没有 6 位码** —— `--otp=xxxxxx` 永远失败；`bypass 2FA` 的 granular token 也压在 EOTP 上，没用。
+3. **dsh.so 要求仓库内 `LICENSE` 文件本体** —— `package.json` 里写 `"license": "MIT"` 不够，必须有文件（0.1.0 因此卡在 `✗ No LICENSE / COPYING file found`）。
+4. **`files` 白名单要显式加 `LICENSE`** —— 否则不打包，dsh.so 仍判缺失。
+
+另外两个小事实：registry 上会留一个 `0.0.0-stage` 占位版本（staging 残留，`latest` 不指向它，无害）；npm 上架有几十秒延迟，`npm view` 立查可能还没有。
+
+### 还欠
+
+1. 等 dsh.so 维护者 merge（Declared → 入库），之后可在 Discover 搜到。
+2. 前端「全机%」列（可选）。
+3. 视频素材：`31 KB 引擎 vs 10 MB 旧探针`、`engine 目录只剩 4 个文件`、`tgz 解包看三个裸文件`。
+
+---
+
 ## 2026-11-27 22:15 · GPU 利用率**并进引擎**（探针进程也没了）
 
 > 用户口径：「并进」。目标是把 21:10 那个 14.8 KB 的独立探针也省掉，让 GPU 数据直接由 `perfcore.exe` 自己算。
