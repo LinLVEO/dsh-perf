@@ -28,8 +28,8 @@
 # 方式一：DSH 插件页 → Add plugin → 选本目录
 # 方式二：从仓库装
 dsh plugin --profile web add https://github.com/LinLVEO/dsh-perf/archive/refs/heads/main.tar.gz
-# 方式三：npm（待发布）
-dsh plugin --profile web add dsh-perf
+# 方式三：npm
+dsh plugin --profile web add @linlveo/dsh-perf
 ```
 
 **体积真相（别被 31 KB 误导）**

@@ -1,7 +1,10 @@
 {
-  "name": "dsh-perf",
+  "name": "@linlveo/dsh-perf",
   "version": "1.0.0",
   "type": "module",
+  "publishConfig": {
+    "access": "public"
+  },
   "description": "DSH 性能侦测台：三层采样（进程内事件循环/工具与轮次开销归因、进程级 Win32 原生引擎、硬件温度功耗显存与 GPU 利用率），提供 9 个 perf_* 工具、侧栏页签与 POST /perf/* 端点；引擎为 FLINT_CHAN 写的 31KB 原生 exe，零运行时依赖。",
   "keywords": [
     "dsh",
