@@ -1,6 +1,6 @@
 {
   "name": "@linlveo/dsh-perf",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "type": "module",
   "publishConfig": {
     "access": "public"
@@ -45,7 +45,8 @@
     "scripts/selftest.mjs",
     "engine/perfcore.exe",
     "engine/perfcore-admin.exe",
-    "engine/HwBridge.dll"
+    "engine/HwBridge.dll",
+    "LICENSE"
   ],
   "dsh": {
     "bundle": {
