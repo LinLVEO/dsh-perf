@@ -68,7 +68,8 @@ Thresholds and segment length are configurable (`autoLogCpuPct`, `autoLogMemMb`,
 ```
 <plugin>\engine\perfcore.exe          sampling engine (FLC)
 <plugin>\engine\HwBridge.dll          hardware bridge (native DLL, must sit next to the exe)
-<plugin>\engine\perfcore-admin.exe    elevated build (optional, for CPU temperature/power)
+<plugin>\engine\perfcore-admin.exe    legacy elevated build (kept in the package, no longer used:
+                                      switching binaries never changed Ring0 access)
 <plugin>\tmp\process-snapshot.json    live snapshot, overwritten every sample interval
 <plugin>\tmp\resident-mode.flag       present = engine samples continuously
 <plugin>\tmp\sample-interval-ms.txt   sampling interval in milliseconds
@@ -85,5 +86,10 @@ Files older than `retentionDays` (default **7 days**) are deleted automatically 
 - Disk IO, GPU load and network throughput are not sampled: they would require child processes or driver
   interfaces that pollute the measurement.
 - CPU temperature / clock / package power need Ring0 (WinRing0 + MSR) and therefore an elevated process.
-  Without it those three fields read 0 while GPU temperature, GPU power and estimated total power still work.
+  The engine inherits the token of whatever starts it, so the supported way is to **start DSH elevated**
+  (Windows shortcut → Properties → Compatibility → "Run this program as an administrator").
+  Swapping the engine binary does not help: the privilege lives on the host process, not on the sampler.
+  When only the plain build runs, `cpu_temp` / `cpu_clock` / `cpu_pwr` read 0 **and `sys_pwr` excludes
+  the CPU** (LibreHardwareMonitor only sums what it can read) — measured: CPU pinned at 100% changes
+  `sys_pwr` by 0 W. Check `hw.power.complete` before treating `sys_pwr` as a whole-machine figure.
 - Token accounting belongs to the billing plugin, not here.

@@ -1217,6 +1217,25 @@ function ensureGpuCounterPath() {
       if (Number(out.gpu_load) > 0) out.gpu_load_lhm = out.gpu_load
       out.gpu_load = Math.round(util * 1000)
     }
+    /**
+     * 功耗口径（2026-11-30 实测）：
+     * CPU 功耗走 MSR/Ring0，普通权限读不到（cpu_pwr=0）；而 LHM 的 Total Power 只累加它
+     * **读得到**的部件 —— 实测 4 个进程把 CPU 拉满，sys_pwr 空闲 62W / 满载 61~62W，差 0W。
+     * 也就是说 sys_pwr 在不提权时**不含 CPU**，会明显偏小。必须显式告诉调用方，别让人当整机总功耗用。
+     */
+    const cpuW = Math.round((Number(out.cpu_pwr) || 0) / 1000)
+    const gpuW = Math.round((Number(out.gpu_pwr) || 0) / 1000)
+    const sysW = Math.round((Number(out.sys_pwr) || 0) / 1000)
+    out.power = {
+      cpuW,
+      gpuW,
+      sysW,
+      /** false = sys_pwr 缺 CPU 部分（不提权时的常态） */
+      complete: cpuW > 0,
+      note: cpuW > 0
+        ? 'sys_pwr 已含 CPU 部分'
+        : 'CPU 功耗读不到（需管理员/Ring0）：sys_pwr 不含 CPU，满载与空闲同值，会明显偏小。做法：以管理员身份启动 DSH，引擎会继承它的令牌',
+    }
     return out
   }
 
@@ -1349,6 +1368,34 @@ function ensureGpuCounterPath() {
         handles: p.h,
         threads: p.th,
       })),
+    }
+  }
+
+  // ---------- 4c-0. CPU 功耗可读性（恒定策略：以管理员启动 DSH）----------
+  /**
+   * 2026-11-30 按用户要求删除了「切换引擎」：
+   * 权限在宿主进程上，把 perfcore 换成 perfcore-admin 并不会改变能不能读 MSR
+   * （本机实测：宿主以管理员启动时，普通 perfcore 也能读到 cpu_temp / cpu_pwr）。
+   * 所以恒定做法是「以管理员身份启动 DSH」，插件这边只如实报告读没读到。
+   */
+  function powerStatus() {
+    let cpuW = 0
+    let fresh = false
+    try {
+      const st = fs.statSync(SNAPSHOT_FILE)
+      fresh = Date.now() - st.mtimeMs < 5000
+      const j = JSON.parse(fs.readFileSync(SNAPSHOT_FILE, "utf8"))
+      const hw = j.hw !== null && typeof j.hw === "object" ? j.hw : null
+      if (hw !== null) cpuW = Math.round((Number(hw.cpu_pwr) || 0) / 1000)
+    } catch (error) { /* 没有快照 */ }
+    const readable = fresh && cpuW > 0
+    return {
+      readable,
+      cpuW,
+      fresh,
+      hint: readable
+        ? "CPU 温度/功耗可读（" + cpuW + "W）"
+        : "CPU 功耗读不到：以管理员身份启动 DSH 即可（本机实测自动提权不可行）",
     }
   }
 
@@ -1701,6 +1748,21 @@ function ensureGpuCounterPath() {
         topPid,
         /** 快照新鲜度：用文件 mtime 算（引擎里那个 ts 不是 Unix 毫秒，直接减会得到几十年） */
         ageMs: Math.max(0, now - st.mtimeMs),
+        /**
+         * 功耗口径（与 hw.power 同源）：complete=false 时 sys_pwr 不含 CPU，别当整机总功耗。
+         * 放在这里是为了让底栏（只读 snapshot）也能显示，而不用再拉一次 procs。
+         */
+        power: (() => {
+          const hw = j.hw !== null && typeof j.hw === 'object' ? j.hw : null
+          if (hw === null) return null
+          const cpuW = Math.round((Number(hw.cpu_pwr) || 0) / 1000)
+          return {
+            cpuW,
+            gpuW: Math.round((Number(hw.gpu_pwr) || 0) / 1000),
+            sysW: Math.round((Number(hw.sys_pwr) || 0) / 1000),
+            complete: cpuW > 0,
+          }
+        })(),
       }
     } catch (error) {
       out = null
@@ -1738,6 +1800,9 @@ function ensureGpuCounterPath() {
        * 两者实测能差 50 倍以上，报数时必须说清是哪一个。
        */
       family: readFamily(),
+      /** 提权采集状态（底栏那个按钮用；CPU 温度/功耗要靠它才有值） */
+      /** CPU 功耗可读性（切换引擎已删除：权限在宿主，以管理员启动 DSH 即可） */
+      power: powerStatus(),
       tickErrors,
       sinkError: sink.error,
       ...snap,

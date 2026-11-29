@@ -416,7 +416,26 @@ GPU 显存（PDH）        = 622~638MB vs  HwBridge 报 539MB 口径不同（一
 
 ## 十一、已知限制
 
-1. **CPU 温度 / 频率 / 功耗需要提权**（Ring0 MSR）。普通权限下 `hw.cpu_temp / cpu_clock / cpu_pwr` 恒为 0，GPU 与整机功耗照常。要这三项就跑 `engine\perfcore-admin.exe`（会弹 UAC）。
+1. **CPU 温度 / 频率 / 功耗需要提权**（Ring0 MSR）。普通权限下 `hw.cpu_temp / cpu_clock / cpu_pwr` 恒为 0。
+   ⚠️ **此时 `hw.sys_pwr` 不含 CPU 部分**——LHM 的 Total Power 只累加它读得到的部件。
+   实测：4 个进程把 CPU 拉满，`sys_pwr` 空闲 62 W、满载 61~62 W，**差值 0 W**。
+
+   **做法只有一个：以管理员身份启动 DSH。** 插件 spawn 的 `perfcore.exe` 会继承管理员令牌，
+   `cpu_pwr` 直接有值，底栏 `pwr 62W?` 的问号自动消失。
+   实测（管理员启动后）：`cpu_temp 56°C / cpu_pwr 75.6W / gpu_pwr 17W / sys_pwr 137.6W`。
+
+   > **为什么不做「切换引擎」按钮**（2026-11-30 做出来又删掉了）：
+   > 权限在**宿主进程**上，把 `perfcore` 换成 `perfcore-admin` 并不会改变能不能读 MSR ——
+   > 实测宿主提权后普通引擎照样读得到，两个引擎读出来是同一组数。那个按钮除了误导没有别的作用。
+   > 另外本机自动提权（`Start-Process -Verb RunAs` / vbs `ShellExecute` / 直接 spawn 三种）
+   > **全部静默失败**，所以「点一下自动提权」这条路本来就不通。
+
+   API 侧请读 `hw.power.complete`：`false` 就说明 `sys_pwr` 偏小，不能当整机总功耗用。
+
+   > **首次以管理员运行时**，LHM 会在 `engine\` 下释放 WinRing0 驱动（`perfcore.sys`，14 KB）——
+   > 这是它读 MSR 的手段。属于运行时产物：**不在 npm 包里，也不进 git**（`.gitignore` 已挡 `*.sys`）。
+   > 部分杀软会把它报成 HackTool，那是 WinRing0 这个驱动本身的历史包袱（CVE-2020-14979），
+   > 不是本插件在做别的事。不想要它就别以管理员运行。
 2. **跨会话历史要开 `dir`**：默认只在内存里留 `retainSec`（900 s）的环形缓冲，进程结束即丢。
 3. **磁盘 IO / 网络吞吐不采**：需要驱动或子进程，会把测量污染。
 4. **GPU 利用率 5 s 刷新**：按时间控频的副作用（这是刻意的，避免自耗随采样频率放大）。

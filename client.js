@@ -27,7 +27,7 @@ window.__ModuleLoader__.load({
      * 打开 DevTools 看到 `[dsh-perf] client loaded` = 模块进图且执行了；
      * 看不到 = 前端没加载（宿主 boot 清单里没有本插件，或加载失败）。
      */
-    const CLIENT_VERSION = '0.2.1'
+    const CLIENT_VERSION = '0.2.2'
     console.log('[dsh-perf] client loaded v' + CLIENT_VERSION + ' · slot=shell.bottom')
     const React = require('react')
     const h = React.createElement
@@ -53,6 +53,15 @@ window.__ModuleLoader__.load({
       },
       name: { color: 'var(--dsw-alias-label-primary)', fontWeight: 600 },
       hot: { color: 'var(--dsw-alias-state-error-primary)' },
+      warn: { color: 'var(--dsw-alias-state-warning-primary, #b7791f)' },
+      actOn: {
+        color: 'var(--dsw-alias-state-success-primary, #2f855a)',
+        border: '0.5px solid var(--dsw-alias-state-success-primary, #2f855a)',
+        borderRadius: '8px',
+        padding: '0 7px',
+        cursor: 'pointer',
+        userSelect: 'none',
+      },
       live: { color: 'var(--dsw-alias-label-secondary)' },
       link: {
         marginLeft: 'auto',
@@ -150,6 +159,15 @@ window.__ModuleLoader__.load({
         }
       }
 
+      /**
+       * 提权采集：CPU 温度/频率/功耗走 Ring0，普通权限读不到，
+       * 连 sys_pwr 也不含 CPU（实测满载与空闲同值）。
+       *
+       * 2026-11-30 删除「切换引擎」按钮：权限在宿主进程上，切 perfcore / perfcore-admin
+       * 不会改变能不能读 MSR —— 实测宿主以管理员启动时普通 perfcore 也能读到。
+       * 恒定策略：以管理员身份启动 DSH；底栏只如实显示 pwr 后面的问号。
+       */
+
       const now = (snap && snap.now) || null
       const fam = (snap && snap.family) || null
       const elp99 = now ? Number(now.elP99) || 0 : 0
@@ -199,6 +217,18 @@ window.__ModuleLoader__.load({
           style: sysPct >= 80 ? S.hot : null,
           title: '全机 CPU 占用（16 条逻辑核合计），与任务管理器「CPU」列同口径',
         }, 'machine ' + n(sysPct, 1) + '%'))
+
+        // 功耗：sys 那个数在不提权时**不含 CPU**，所以补个 "?" 提醒
+        const pw = fam && fam.power ? fam.power : null
+        if (pw !== null) {
+          parts.push(h('span', {
+            key: 'pwr',
+            style: pw.complete ? null : S.warn,
+            title: pw.complete
+              ? '功耗：GPU ' + pw.gpuW + 'W / CPU ' + pw.cpuW + 'W / 整机 ' + pw.sysW + 'W（已提权，含 CPU）'
+              : '整机 ' + pw.sysW + 'W 不含 CPU（CPU 功耗需 Ring0）。以管理员身份启动 DSH 后才是完整值',
+          }, 'pwr ' + pw.sysW + 'W' + (pw.complete ? '' : '?')))
+        }
       }
 
       const updLabel = checking
