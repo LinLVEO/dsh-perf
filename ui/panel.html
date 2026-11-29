@@ -1,0 +1,345 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>dsh-perf · 性能台（自托管）</title>
+<style>
+  :root{
+    --bg:#f6f7f9; --fg:#1c2024; --dim:#6b7280; --line:#e3e6ea; --card:#fff;
+    --bad:#c0392b; --warn:#b7791f; --ok:#2f855a; --acc:#2563eb;
+  }
+  @media (prefers-color-scheme:dark){
+    :root{ --bg:#16181c; --fg:#e6e8eb; --dim:#9aa3ad; --line:#2a2e35; --card:#1e2126;
+           --bad:#e57373; --warn:#e0b252; --ok:#68d391; --acc:#7aa7ff; }
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--fg);
+       font:13px/1.5 ui-monospace,SFMono-Regular,Consolas,"Cascadia Mono",monospace}
+  header{position:sticky;top:0;z-index:9;display:flex;flex-wrap:wrap;gap:10px;align-items:center;
+         padding:10px 16px;background:var(--card);border-bottom:1px solid var(--line)}
+  h1{font-size:14px;margin:0;font-weight:600}
+  .tag{color:var(--dim);font-size:12px}
+  .sp{flex:1}
+  button,select,input{font:inherit;color:inherit;background:var(--card);
+        border:1px solid var(--line);border-radius:6px;padding:3px 8px}
+  button{cursor:pointer}
+  button:hover{border-color:var(--acc)}
+  main{padding:14px 16px 40px;max-width:1600px;margin:0 auto}
+  .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px;margin-bottom:14px}
+  .kpi{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:9px 11px}
+  .kpi .k{color:var(--dim);font-size:11px;letter-spacing:.03em}
+  .kpi .v{font-size:20px;font-weight:600;margin-top:2px}
+  .kpi .u{font-size:11px;color:var(--dim);margin-left:3px;font-weight:400}
+  .kpi.bad{border-color:var(--bad)} .kpi.bad .v{color:var(--bad)}
+  .kpi.warn{border-color:var(--warn)} .kpi.warn .v{color:var(--warn)}
+  section{background:var(--card);border:1px solid var(--line);border-radius:8px;margin-bottom:14px;overflow:hidden}
+  section>h2{font-size:12px;margin:0;padding:8px 12px;border-bottom:1px solid var(--line);
+             color:var(--dim);font-weight:600;letter-spacing:.04em;text-transform:uppercase;
+             display:flex;gap:8px;align-items:center}
+  section>h2 .n{color:var(--fg);background:var(--bg);border-radius:10px;padding:0 7px;font-size:11px}
+  .wrap{overflow:auto;max-height:420px}
+  table{width:100%;border-collapse:collapse;font-size:12px}
+  th,td{padding:5px 10px;text-align:right;white-space:nowrap;border-bottom:1px solid var(--line)}
+  th{position:sticky;top:0;background:var(--card);color:var(--dim);font-weight:600;cursor:pointer;user-select:none;z-index:1}
+  th:first-child,td:first-child{text-align:left}
+  tbody tr:hover{background:color-mix(in srgb,var(--acc) 8%,transparent)}
+  .num{font-variant-numeric:tabular-nums}
+  .charts{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:12px}
+  .chart{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:8px 10px 4px}
+  .chart .t{display:flex;justify-content:space-between;color:var(--dim);font-size:11px;margin-bottom:2px}
+  .chart .t b{color:var(--fg);font-weight:600;font-size:12px}
+  svg{display:block;width:100%;height:88px}
+  .empty{padding:14px;color:var(--dim);font-size:12px}
+  .err{color:var(--bad)}
+  .pill{display:inline-block;padding:1px 7px;border-radius:9px;font-size:11px;
+        border:1px solid var(--line);color:var(--dim)}
+  .pill.ok{color:var(--ok);border-color:var(--ok)}
+  .pill.bad{color:var(--bad);border-color:var(--bad)}
+  footer{padding:8px 16px;color:var(--dim);font-size:11px;display:flex;gap:14px;flex-wrap:wrap}
+  code{background:var(--bg);border-radius:4px;padding:0 4px}
+</style>
+</head>
+<body>
+<header>
+  <h1>dsh-perf 性能台</h1>
+  <span class="tag" id="hdr-ver">—</span>
+  <span class="tag" id="hdr-host">宿主 —</span>
+  <span class="tag" id="hdr-live">—</span>
+  <span class="sp"></span>
+  <label class="tag">自动刷新 <select id="auto">
+    <option value="0">关</option><option value="3000">3s</option>
+    <option value="5000" selected>5s</option><option value="10000">10s</option><option value="30000">30s</option>
+  </select></label>
+  <button id="btn-refresh">刷新</button>
+</header>
+
+<main>
+  <div class="grid" id="kpi"></div>
+
+  <div class="charts" id="charts"></div>
+
+  <section>
+    <h2>进程 <span class="n" id="proc-n">0</span>
+      <span class="sp"></span>
+      <input id="proc-q" placeholder="名字 / pid 过滤" style="width:180px">
+      <span class="tag" id="proc-src"></span>
+    </h2>
+    <div class="wrap"><table id="proc-table"><thead></thead><tbody></tbody></table></div>
+  </section>
+
+  <section>
+    <h2>轮次开销 <span class="n" id="turn-n">0</span><span class="tag">wallMs = 工具 + 模型/等待</span></h2>
+    <div class="wrap"><table id="turn-table"><thead></thead><tbody></tbody></table></div>
+  </section>
+
+  <section>
+    <h2>工具耗时 <span class="n" id="tool-n">0</span></h2>
+    <div class="wrap"><table id="tool-table"><thead></thead><tbody></tbody></table></div>
+  </section>
+
+  <section>
+    <h2>慢事件 <span class="n" id="slow-n">0</span> <span class="tag" id="slow-th"></span></h2>
+    <div class="wrap"><table id="slow-table"><thead></thead><tbody></tbody></table></div>
+  </section>
+
+  <section>
+    <h2>告警 <span class="n" id="alert-n">0</span></h2>
+    <div class="wrap"><table id="alert-table"><thead></thead><tbody></tbody></table></div>
+  </section>
+
+  <section>
+    <h2>自检 / 降级状态</h2>
+    <div class="wrap"><pre id="diag" style="margin:0;padding:10px 12px;white-space:pre-wrap;font-size:11.5px">…</pre></div>
+  </section>
+</main>
+
+<footer>
+  <span>端点：<code>GET|POST /perf/snapshot</code> <code>/perf/procs</code> <code>/perf/series</code> <code>/perf/turns</code> <code>/perf/slow</code> <code>/perf/logs</code> <code>/perf/alerts</code> <code>/perf/update</code> <code>/perf/diag</code></span>
+  <span>本页由插件自己托管（webServer），不依赖 DSH 前端模块系统 —— 版本适配面只剩 tools + webServer。</span>
+</footer>
+
+<script>
+const BASE = location.pathname.replace(/\/panel\/?$/, '/');
+const $ = (s) => document.querySelector(s);
+const state = { procs: [], procSort: { key: 'cpum', dir: -1 }, procFilter: '' };
+
+function f(n, d = 0) {
+  if (n === undefined || n === null || Number.isNaN(n)) return '—';
+  const v = Number(n);
+  if (!Number.isFinite(v)) return '—';
+  return d === 0 ? String(Math.round(v)) : v.toFixed(d);
+}
+function bytes(kb) {
+  const v = Number(kb) || 0;
+  return v >= 1048576 ? (v / 1048576).toFixed(1) + ' GB'
+    : v >= 1024 ? (v / 1024).toFixed(1) + ' MB' : v + ' KB';
+}
+async function api(ep, params) {
+  const u = new URL(BASE + ep, location.origin);
+  for (const [k, v] of Object.entries(params || {})) if (v !== undefined && v !== '') u.searchParams.set(k, v);
+  const r = await fetch(u, { headers: { accept: 'application/json' } });
+  if (!r.ok) throw new Error(ep + ' → HTTP ' + r.status);
+  const j = await r.json();
+  if (j && j.error) throw new Error(ep + ' → ' + (j.error.message || JSON.stringify(j.error)));
+  return j;
+}
+function table(el, cols, rows, opts) {
+  const thead = el.querySelector('thead');
+  const tbody = el.querySelector('tbody');
+  thead.innerHTML = '<tr>' + cols.map((c) =>
+    '<th data-k="' + c.k + '"' + (c.sort ? '' : ' style="cursor:default"') + '>' + c.t + '</th>').join('') + '</tr>';
+  if (!rows.length) {
+    tbody.innerHTML = '<tr><td colspan="' + cols.length + '" class="empty">' + ((opts && opts.empty) || '暂无数据') + '</td></tr>';
+  } else {
+    tbody.innerHTML = rows.map((r) => '<tr>' + cols.map((c) => {
+      const v = c.f ? c.f(r) : (r[c.k] ?? '');
+      return '<td class="' + (c.num ? 'num' : '') + '">' + v + '</td>';
+    }).join('') + '</tr>').join('');
+  }
+  if (opts && opts.onSort) {
+    thead.querySelectorAll('th[data-k]').forEach((th) => {
+      th.onclick = () => opts.onSort(th.dataset.k);
+    });
+  }
+}
+function sparkline(el, title, unit, points, color) {
+  const vals = points.map((p) => Number(p.v) || 0);
+  const max = Math.max(1, ...vals);
+  const w = 320, h = 88, pad = 2;
+  const step = vals.length > 1 ? (w - pad * 2) / (vals.length - 1) : 0;
+  const pts = vals.map((v, i) => (pad + i * step).toFixed(1) + ',' + (h - pad - (v / max) * (h - pad * 2)).toFixed(1)).join(' ');
+  el.innerHTML =
+    '<div class="t"><b>' + title + '</b><span>max ' + f(max, 1) + ' ' + unit + ' · ' + vals.length + ' 点</span></div>' +
+    '<svg viewBox="0 0 ' + w + ' ' + h + '" preserveAspectRatio="none">' +
+    '<polyline fill="none" stroke="' + color + '" stroke-width="1.4" points="' + pts + '"/>' +
+    '<line x1="0" y1="' + (h - pad) + '" x2="' + w + '" y2="' + (h - pad) + '" stroke="var(--line)" stroke-width="1"/>' +
+    '</svg>';
+}
+function kpiCard(label, value, unit, cls) {
+  return '<div class="kpi ' + (cls || '') + '"><div class="k">' + label + '</div>' +
+    '<div class="v num">' + value + (unit ? '<span class="u">' + unit + '</span>' : '') + '</div></div>';
+}
+
+async function loadSnapshot() {
+  let s;
+  try { s = await api('snapshot', { topN: 12, slowN: 12, turnWindow: 20 }); }
+  catch (e) { $('#hdr-live').innerHTML = '<span class="err">' + e.message + '</span>'; return; }
+
+  $('#hdr-ver').textContent = 'v' + (s.version || '?');
+  $('#hdr-live').textContent = '采样 ' + f(s.seriesLen) + ' 点 · 运行 ' + f(s.uptimeSec) + 's';
+
+  const n = s.now || {};
+  const el99 = Number(n.elP99) || 0;
+  const cpu = Number(n.procCorePct) || 0;
+  $('#kpi').innerHTML = [
+    kpiCard('进程 CPU（逻辑核）', f(cpu, 1), '%', cpu >= 100 ? 'bad' : cpu >= 50 ? 'warn' : ''),
+    kpiCard('进程 CPU（全机）', f(n.procHostPct, 1), '%'),
+    kpiCard('全机 CPU', f(n.sysPct, 1), '%'),
+    kpiCard('RSS', f(n.rssMb), 'MB', Number(n.rssMb) >= 2000 ? 'warn' : ''),
+    kpiCard('堆', f(n.heapUsedMb) + '/' + f(n.heapTotalMb), 'MB'),
+    kpiCard('事件循环 p99', f(el99, 1), 'ms', el99 >= 200 ? 'bad' : el99 >= 50 ? 'warn' : ''),
+    kpiCard('定时器漂移', f(n.driftMs, 1), 'ms'),
+    kpiCard('句柄', f(n.handles)),
+    kpiCard('工具调用', f(s.toolTotal) + ' / 失败 ' + f(s.toolErrorTotal)),
+    kpiCard('轮次', f(s.turnTotal)),
+  ].join('');
+
+  const metrics = [
+    { m: 'procCorePct', t: '进程 CPU（逻辑核）', u: '%', c: '#2563eb' },
+    { m: 'elP99', t: '事件循环 p99', u: 'ms', c: '#c0392b' },
+    { m: 'rssMb', t: '常驻内存 RSS', u: 'MB', c: '#2f855a' },
+  ];
+  const charts = [];
+  for (const x of metrics) {
+    try {
+      const r = await api('series', { metric: x.m, windowSec: 300, stepSec: 5 });
+      charts.push({ ...x, points: r.points || [] });
+    } catch (e) { charts.push({ ...x, points: [] }); }
+  }
+  $('#charts').innerHTML = charts.map((c) => '<div class="chart" data-m="' + c.m + '"></div>').join('');
+  charts.forEach((c, i) => sparkline($('#charts').children[i], c.t, c.u, c.points, c.c));
+
+  // 轮次
+  const turns = s.recentTurns || [];
+  $('#turn-n').textContent = turns.length;
+  table($('#turn-table'), [
+    { k: 'turn', t: '轮次' },
+    { k: 'session', t: '会话', f: (r) => '<span class="tag">' + (r.session || '') + '</span>' },
+    { k: 'wallMs', t: '墙钟', num: true, f: (r) => f(r.wallMs) + 'ms' },
+    { k: 'toolMs', t: '工具', num: true, f: (r) => f(r.toolMs) + 'ms' },
+    { k: 'modelMs', t: '模型/等待', num: true, f: (r) => f(r.modelMs) + 'ms' },
+    { k: 'toolCalls', t: '工具数', num: true },
+    { k: 'toolTop', t: '最贵工具', f: (r) => (r.toolTop || []).map((x) => x.name + ' ' + f(x.ms) + 'ms').join(', ') },
+  ], turns, { empty: '还没有轮次数据（等一次对话结束）' });
+
+  // 工具榜
+  const tools = s.tools || [];
+  $('#tool-n').textContent = tools.length;
+  table($('#tool-table'), [
+    { k: 'name', t: '工具' },
+    { k: 'count', t: '次数', num: true },
+    { k: 'totalMs', t: '合计', num: true, f: (r) => f(r.totalMs ?? r.total) + 'ms' },
+    { k: 'avgMs', t: '均值', num: true, f: (r) => f(r.avgMs ?? r.avg, 1) + 'ms' },
+    { k: 'p50', t: 'p50', num: true, f: (r) => f(r.p50, 1) },
+    { k: 'p90', t: 'p90', num: true, f: (r) => f(r.p90, 1) },
+    { k: 'p99', t: 'p99', num: true, f: (r) => f(r.p99, 1) },
+    { k: 'max', t: 'max', num: true, f: (r) => f(r.max, 1) },
+    { k: 'errors', t: '失败', num: true, f: (r) => (Number(r.errors) ? '<span class="err">' + r.errors + '</span>' : '0') },
+  ], tools, { empty: '还没有工具调用' });
+
+  // 慢事件
+  const slow = s.slow || [];
+  $('#slow-n').textContent = slow.length;
+  $('#slow-th').textContent = '阈值 ' + f(s.config && s.config.slowToolMs) + 'ms';
+  table($('#slow-table'), [
+    { k: 'tool', t: '工具', f: (r) => r.tool || r.name || '—' },
+    { k: 'ms', t: '耗时', num: true, f: (r) => f(r.ms) + 'ms' },
+    { k: 'session', t: '会话', f: (r) => '<span class="tag">' + (r.session || r.sessionId || '') + '</span>' },
+    { k: 'turn', t: '轮次', num: true },
+    { k: 'step', t: '步', num: true },
+    { k: 'at', t: '时间', f: (r) => r.at || (r.ts ? new Date(r.ts).toLocaleTimeString() : '') },
+  ], slow, { empty: '没有超过阈值的工具调用' });
+
+  // 告警
+  const al = (s.alerts && s.alerts.latest) || [];
+  $('#alert-n').textContent = (s.alerts && s.alerts.count) || 0;
+  table($('#alert-table'), [
+    { k: 'at', t: '时间' }, { k: 'kind', t: '类型' }, { k: 'message', t: '内容' },
+  ], al, { empty: '无告警' });
+}
+
+async function loadProcs() {
+  let p;
+  try { p = await api('procs', { topN: 300 }); }
+  catch (e) { $('#proc-src').innerHTML = '<span class="err">' + e.message + '</span>'; return; }
+  if (!p.ok || !p.available) {
+    $('#proc-src').innerHTML = '<span class="err">引擎不可用：' + (p.error || '未知') + '</span>';
+    return;
+  }
+  state.procs = (p.top || []).map((x) => ({ ...x, cpum: x.cpuMilli != null ? x.cpuMilli / 1000 : (Number(x.cpu) || 0) }));
+  $('#proc-n').textContent = p.count + ' / ' + state.procs.length + ' 行';
+  const age = p.stale ? '<span class="err">快照 ' + f(p.ageMs) + 'ms 前（旧）</span>' : '快照 ' + f(p.ageMs) + 'ms 前';
+  const hw = p.hw ? ' · GPU ' + f((p.hw.gpuUtil || p.hw.gpu || 0) / 1000, 1) + '%' : '';
+  $('#proc-src').innerHTML = '来源 ' + p.source + ' · ' + age + hw;
+  renderProcs();
+}
+
+function renderProcs() {
+  const q = state.procFilter.trim().toLowerCase();
+  let rows = state.procs;
+  if (q) rows = rows.filter((r) => String(r.name || '').toLowerCase().includes(q) || String(r.pid).includes(q));
+  const { key, dir } = state.procSort;
+  rows = rows.slice().sort((a, b) => {
+    const av = key === 'name' ? String(a.name || '') : Number(a[key]) || 0;
+    const bv = key === 'name' ? String(b.name || '') : Number(b[key]) || 0;
+    return av < bv ? dir : av > bv ? -dir : 0;
+  }).slice(0, 200);
+  table($('#proc-table'), [
+    { k: 'name', t: '进程' },
+    { k: 'pid', t: 'PID', num: true },
+    { k: 'ppid', t: '父PID', num: true },
+    { k: 'cpum', t: 'CPU%', num: true, f: (r) => f(r.cpum, 1) },
+    { k: 'wsKb', t: '工作集', num: true, f: (r) => bytes(r.wsKb) },
+    { k: 'privKb', t: '私有', num: true, f: (r) => bytes(r.privKb) },
+    { k: 'handles', t: '句柄', num: true },
+    { k: 'threads', t: '线程', num: true },
+  ], rows, {
+    empty: '没有匹配进程',
+    onSort: (k) => {
+      if (state.procSort.key === k) state.procSort.dir *= -1;
+      else state.procSort = { key: k, dir: k === 'name' ? 1 : -1 };
+      renderProcs();
+    },
+  });
+}
+
+async function loadDiag() {
+  try {
+    const d = await api('diag', {});
+    $('#hdr-host').textContent = '宿主 ' + ((d.host && d.host.version) || 'unknown');
+    $('#diag').textContent = JSON.stringify(d, null, 2);
+  } catch (e) {
+    $('#diag').textContent = '自检不可用：' + e.message;
+  }
+}
+
+let timer = null;
+function schedule() {
+  if (timer) { clearInterval(timer); timer = null; }
+  const ms = Number($('#auto').value) || 0;
+  if (ms > 0) timer = setInterval(refresh, ms);
+}
+async function refresh() {
+  await Promise.allSettled([loadSnapshot(), loadProcs(), loadDiag()]);
+}
+
+$('#btn-refresh').onclick = refresh;
+$('#auto').onchange = schedule;
+$('#proc-q').oninput = (e) => { state.procFilter = e.target.value; renderProcs(); };
+
+refresh();
+schedule();
+</script>
+</body>
+</html>

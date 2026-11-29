@@ -8,7 +8,7 @@
  *   · 外部侧：HTTP `POST /perf/<endpoint>`（同一路由，脚本/curl 可直接取）
  *
  * 三层指标（这是设计重点，不是堆字段）：
- *   1. **系统层**：进程 CPU（单核口径 + 全机口径）、RSS/堆、全机 CPU/内存、句柄数、定时器漂移
+ *   1. **系统层**：进程 CPU（逻辑核口径 + 全机口径）、RSS/堆、全机 CPU/内存、句柄数、定时器漂移
  *   2. **事件循环层**：p50/p99/max —— DSH 卡不卡看这个，不看 CPU 占用
  *   3. **归因层**：每轮 `wallMs = toolMs + modelMs`；每个工具的分位耗时与失败数
  *
@@ -20,11 +20,18 @@
 
 import fs from 'node:fs'
 import path from 'node:path'
+import https from 'node:https'
+import os from 'node:os'
 import { spawn, execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
+import { createRequire } from 'node:module'
 import { Collector } from './lib/collector.js'
 import { Agg } from './lib/aggregate.js'
 import { readTraceRows, summarizeRows, summarizeGroups, pickTargets } from './lib/trace-rows.js'
+import { appendSegment, scanStats, queryLogs, parseTime } from './lib/logstore.js'
+// ⚠️ 诊断符号必须起别名：本文件里有个 `function mark(args)`（perf_mark 工具实现），
+// 直接 import 同名会把它遮蔽，mark(true) 会变成调用工具函数并返回对象 → 报告里出现 [object Object]。
+import { describeError, writeReport, mark as diagMark } from './lib/diagnose.js'
 
 export const name = 'perf-probe'
 
@@ -66,6 +73,32 @@ const RESIDENT_FLAG = path.join(TMP_DIR, 'resident-mode.flag')
 const INTERVAL_FILE = path.join(TMP_DIR, 'sample-interval-ms.txt')
 const LOGS_MANUAL_DIR = path.join(TMP_DIR, 'logs-manual')
 const LOGS_AUTO_DIR = path.join(TMP_DIR, 'logs-auto')
+/**
+ * 自动日志的**运行时开关**（存在这个文件 = 暂停主动写盘）。
+ * 为什么不只用 config：改 cordis.patch.yml 要重启宿主，用户想的是「随手一按就停」。
+ * 文件在就停、删了就恢复，前端按钮和 curl 都能切，代价为零。
+ * ⚠️ 暂停时不写盘，但内存里正在攒的那一段直接丢弃 —— 用户的意图就是「别再写了」。
+ */
+const AUTO_LOG_OFF = path.join(TMP_DIR, 'auto-log.off')
+/**
+ * 包名与版本：更新通道要用。
+ * 版本**必须**从 package.json 读，不能在代码里抄一份 —— 发布时改了 json 忘了改代码，
+ * 就会出现「本地 0.1.2 却报 0.1.1，永远提示有新版本」这种经典自欺。
+ * 读不到（打包器裁剪 / 只带 host.js 的极端情况）就是 '0.0.0'，此时不提示更新。
+ */
+const PKG_NAME = '@linlveo/dsh-perf'
+const PKG_VERSION = (() => {
+  try {
+    const doc = JSON.parse(fs.readFileSync(path.join(PLUGIN_DIR, 'package.json'), 'utf8'))
+    return typeof doc.version === 'string' ? doc.version : '0.0.0'
+  } catch (error) {
+    return '0.0.0'
+  }
+})()
+/** 更新检查的缓存文件与有效期（30 分钟内不重复打 registry；手动 force 可绕过）。 */
+const UPDATE_CACHE_FILE = path.join(TMP_DIR, 'update-check.json')
+const UPDATE_TTL_MS = 30 * 60 * 1000
+const UPDATE_TIMEOUT_MS = 7000
 /** 超过这个年龄的快照视为「引擎没在写」。 */
 const PROCS_STALE_MS = 3000
 const ENGINE_TIMEOUT_MS = 20000
@@ -132,6 +165,119 @@ function runEngineOnce() {
   return pending
 }
 
+// ---------- 4e. 更新通道（npm registry 只读查询）----------
+/**
+ * 为什么不引第三方更新库：@stardustlc/dsh-updates 那类库把包名白名单写死在
+ * policy.js 里（`if (!Object.hasOwn(PACKAGES, name)) throw 'unknown-package'`），
+ * 只服务自家插件族；而 npm 这条通道本身极简 —— 一个 GET 就够：
+ *
+ *   GET https://registry.npmjs.org/<pkg>
+ *     .dist-tags.latest        最新版本号
+ *     .time[version]           发布时间
+ *     .versions[v].dist.tarball 包地址
+ *
+ * 这条 GET 无需 token、无需 CORS 配置（registry 自己回 Access-Control-Allow-Origin: *），
+ * 所以浏览器侧也能直接打，host 挂掉时前端有回落。
+ *
+ * 真正「装上去」这件事插件管不了也不该管：DSH 里由 plugin_manager / `dsh plugin`
+ * （转发 pnpm）负责，装完要重启 dsh web。插件只负责「知道有新版本 + 把命令给到人」。
+ */
+function httpsJson(url, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    const req = https.get(url, {
+      headers: { accept: 'application/json', 'user-agent': 'dsh-perf/' + PKG_VERSION + ' (update-check)' },
+    }, (res) => {
+      if (res.statusCode !== 200) {
+        res.resume()
+        reject(new Error('registry HTTP ' + res.statusCode))
+        return
+      }
+      let buf = ''
+      let size = 0
+      res.setEncoding('utf8')
+      res.on('data', (chunk) => {
+        size += chunk.length
+        if (size > 4 * 1024 * 1024) {
+          req.destroy(new Error('registry 响应过大（>4MB），已放弃'))
+          return
+        }
+        buf += chunk
+      })
+      res.on('end', () => {
+        try { resolve(JSON.parse(buf)) } catch (error) { reject(new Error('registry 返回非 JSON')) }
+      })
+    })
+    req.setTimeout(timeoutMs, () => { req.destroy(new Error('registry 超时 ' + timeoutMs + 'ms')) })
+    req.on('error', reject)
+  })
+}
+
+export async function checkUpdate(args) {
+  const a = args || {}
+  const force = a.force === true
+  if (!force) {
+    try {
+      const cached = JSON.parse(fs.readFileSync(UPDATE_CACHE_FILE, 'utf8'))
+      if (cached && Date.now() - Number(cached.checkedAt) < UPDATE_TTL_MS && cached.value) {
+        // ⚠️ 缓存里存着上次的 current（本地版本）。升级后若原样返回，前端 header 会显示旧版本号、
+        // hasUpdate 也算错 —— 所以这两个字段每次按当前 PKG_VERSION 重算，只复用远端信息。
+        const latest = typeof cached.value.latest === 'string' ? cached.value.latest : null
+        return {
+          ...cached.value,
+          current: PKG_VERSION,
+          hasUpdate: latest === null ? false : cmpVersion(latest, PKG_VERSION) > 0,
+          cached: true,
+          cacheAgeSec: Math.round((Date.now() - cached.checkedAt) / 1000),
+        }
+      }
+    } catch (error) { /* 没缓存或读坏了，继续打 registry */ }
+  }
+  let doc
+  try {
+    doc = await httpsJson('https://registry.npmjs.org/' + encodeURIComponent(PKG_NAME), UPDATE_TIMEOUT_MS)
+  } catch (error) {
+    return {
+      ok: false,
+      name: PKG_NAME,
+      current: PKG_VERSION,
+      error: String(error && error.message ? error.message : error),
+      hint: '离线或 registry 不通时不影响插件本体；手动升级命令始终可用：dsh plugin add ' + PKG_NAME + '@latest',
+    }
+  }
+  const latest = doc && doc['dist-tags'] ? doc['dist-tags'].latest : null
+  if (typeof latest !== 'string') {
+    return { ok: false, name: PKG_NAME, current: PKG_VERSION, error: 'registry 文档里没有 dist-tags.latest' }
+  }
+  const versions = Object.keys(doc.versions || {})
+  const release = (doc.versions && doc.versions[latest]) || {}
+  const dist = release.dist || {}
+  const value = {
+    ok: true,
+    name: PKG_NAME,
+    current: PKG_VERSION,
+    latest,
+    hasUpdate: cmpVersion(latest, PKG_VERSION) > 0,
+    publishedAt: doc.time && doc.time[latest] ? doc.time[latest] : null,
+    unpackedBytes: typeof dist.unpackedSize === 'number' ? dist.unpackedSize : null,
+    fileCount: typeof dist.fileCount === 'number' ? dist.fileCount : null,
+    tarball: typeof dist.tarball === 'string' ? dist.tarball : null,
+    versionCount: versions.length,
+    recentVersions: versions.slice(-6),
+    registry: 'https://registry.npmjs.org',
+    homepage: 'https://www.npmjs.com/package/' + PKG_NAME,
+    installCommand: 'dsh plugin add ' + PKG_NAME + '@' + latest,
+    upgradeCommand: 'dsh plugin add ' + PKG_NAME + '@latest',
+    /** 本机实测：0.2.x 的 install_bundle 链路缺 pnpm.mjs，只能走 CLI 转发 pnpm 这条 */
+    note: '装完必须重启 dsh web（agent 不能自己重启宿主）。',
+    checkedAt: Date.now(),
+  }
+  try {
+    fs.mkdirSync(TMP_DIR, { recursive: true })
+    fs.writeFileSync(UPDATE_CACHE_FILE, JSON.stringify({ checkedAt: Date.now(), value }, null, 2), 'utf8')
+  } catch (error) { /* 缓存写不进去不影响本次返回 */ }
+  return value
+}
+
 const DEFAULT_CONFIG = {
   /** 采样间隔（毫秒）。1000 够用；压到 250 会自己造开销。 */
   tickMs: 1000,
@@ -146,16 +292,27 @@ const DEFAULT_CONFIG = {
   /** JSONL 落盘目录；空串 = 不落盘。 */
   dir: '',
   /** >0 时事件循环 p99 超阈值打一条宿主日志（30 秒最多一条，避免刷屏）。 */
-  warnElP99Ms: 0,
+  /**
+   * 事件循环 p99 告警阈值（毫秒），0 = 关。
+   * 默认 200：p99 超过 200ms 基本就是用户能感觉到的卡（本机正常值 20~60ms）。
+   * 2026-11-30 从 0 改成 200 —— 之前这个信号只在 series 里躺着，没人会主动去翻。
+   */
+  warnElP99Ms: 200,
   /**
    * 常驻引擎的采样间隔（毫秒）。
-   * 用户 2026-11-27 定：引擎常驻更好 —— 25.9MB 内存 + 5% 单核（250ms）/~2.5%（500ms），
+   * 用户 2026-11-27 定：引擎常驻更好 —— 25.9MB 内存 + 5% 逻辑核（250ms）/~2.5%（500ms），
    * 换"随时有数、trace 不用预热"。500 是精度与开销的折中。
    */
   engineIntervalMs: 500,
   /** 自动日志：某进程 CPU 或内存超阈值时，引擎自己写一份 CSV（用户 2026-11-27 要求）。 */
-  autoLogEnabled: true,
-  /** 触发阈值：CPU 占单核百分比 */
+  /**
+   * 自动写盘**默认关**（用户 2026-11-28 定：这些日志他根本用不上）。
+   * 打开方式二选一：① 前端页签 header 的「自动记录：关」按钮点一下（写 tmp\auto-log.off 反向标记）；
+   * ② 这个配置改 true（要重启）。
+   * 想临时看一眼数据，用 perf_logs 查已存的文件就够；要从现在开始记，再打开。
+   */
+  autoLogEnabled: false,
+  /** 触发阈值：CPU 占**一条逻辑处理器**的百分比（0~100；多线程进程可超 100，这里按单线程口径设阈值） */
   autoLogCpuPct: 60,
   /** 触发阈值：工作集 MB */
   autoLogMemMb: 2000,
@@ -165,6 +322,11 @@ const DEFAULT_CONFIG = {
   autoLogDurationSec: 20,
   /** tmp 下日志保留天数（默认 7 天，超期自动删） */
   retentionDays: 7,
+  /**
+   * 单个日志文件的体积告警阈值（MB）。**只报警，不停止书写**（用户 2026-11-28 要求）。
+   * 用户明确：告警目标是**单个文件**，不管目录总量 —— 目录大小由 7 天保留期自己滚，不需要盯着。
+   */
+  autoLogFileWarnMb: 8,
 }
 
 function stamp(ms) {
@@ -198,7 +360,145 @@ function pctOf(sorted, p) {
   return sorted[Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1))]
 }
 
-export function apply(ctx, rawConfig) {
+/**
+ * 版本范围判定：只认 `>=1.2.3 <2.0.0` / `^` 之外的最常见写法（空格分隔的若干约束）。
+ * 认不出返回 null（= 无法判定），调用方必须如实说"unknown"，不许猜。
+ */
+function inRange(version, range) {
+  if (typeof range !== 'string' || range.trim() === '') return null
+  const parts = range.trim().split(/\s+/)
+  for (const part of parts) {
+    const m = /^(>=|<=|>|<|=)?\s*v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$/.exec(part)
+    if (m === null) return null
+    const op = m[1] === undefined ? '=' : m[1]
+    const c = cmpVersion(version, m[2])
+    if (op === '>=' && !(c >= 0)) return false
+    if (op === '>' && !(c > 0)) return false
+    if (op === '<=' && !(c <= 0)) return false
+    if (op === '<' && !(c < 0)) return false
+    if (op === '=' && c !== 0) return false
+  }
+  return true
+}
+
+/**
+ * 更新预演（只读）：拉**某一条版本**的 manifest，回答「这版适不适合当前宿主」。
+ *
+ * 守三条：
+ *   ① 不下载 tarball —— registry 的单版本 manifest 已经带 `engines` / `dsh` / `dist.integrity`，够判。
+ *   ② 不写 node_modules、不重启宿主 —— 真要装就交给 `dsh plugin add` / 宿主 plugin_manager。
+ *   ③ 判不出来就说 unknown，并列出为什么 —— 不允许"看着像能装"就放行。
+ */
+export async function previewUpdate(args) {
+  const a = args || {}
+  const hostVersion = typeof a.hostVersion === 'string' && a.hostVersion !== '' ? a.hostVersion : 'unknown'
+  let version = typeof a.version === 'string' && a.version !== '' ? a.version : null
+  if (version === null) {
+    const base = await checkUpdate({ force: a.force === true })
+    if (!base.ok || typeof base.latest !== 'string') {
+      return {
+        ok: false,
+        current: PKG_VERSION,
+        error: base && base.error ? base.error : '无法确定目标版本',
+        hint: '也可以显式带 version 参数：GET /perf/update?mode=preview&version=0.2.0',
+      }
+    }
+    version = base.latest
+  }
+  let doc
+  try {
+    doc = await httpsJson('https://registry.npmjs.org/' + encodeURIComponent(PKG_NAME) + '/' + encodeURIComponent(version), UPDATE_TIMEOUT_MS)
+  } catch (error) {
+    return { ok: false, current: PKG_VERSION, version, error: 'manifest 拉取失败：' + String(error && error.message ? error.message : error) }
+  }
+
+  const reasons = []
+  let verdict = 'compatible'
+  const degrade = (v) => { if (verdict === 'compatible') verdict = v }
+
+  // ① 包名：改名的包会被宿主当成另一个插件（可能双份加载），这条不过直接 incompatible
+  if (doc.name !== PKG_NAME) {
+    verdict = 'incompatible'
+    reasons.push('包名不一致：新版是 ' + String(doc.name) + '，当前是 ' + PKG_NAME + '（会变成两个插件同时跑）')
+  } else {
+    reasons.push('包名一致：' + PKG_NAME)
+  }
+
+  // ② engines.dsh：新版自称支持哪些宿主
+  const want = doc.engines && typeof doc.engines.dsh === 'string' ? doc.engines.dsh : null
+  if (want === null) {
+    degrade('unknown')
+    reasons.push('新版未声明 engines.dsh —— 无法判定宿主兼容性')
+  } else if (hostVersion === 'unknown') {
+    degrade('unknown')
+    reasons.push('本机宿主版本探测不到，无法判定 ' + want + ' 是否覆盖')
+  } else {
+    const ok = inRange(hostVersion, want)
+    if (ok === null) {
+      degrade('unknown')
+      reasons.push('新版范围写法认不出：' + want)
+    } else if (ok === false) {
+      verdict = 'incompatible'
+      reasons.push('宿主 ' + hostVersion + ' 不在新版声明范围 ' + want + ' 内')
+    } else {
+      reasons.push('宿主 ' + hostVersion + ' 落在新版声明范围 ' + want + ' 内')
+    }
+  }
+
+  // ③ 前端声明：决定装完要不要刷新页面
+  const clientDecl = doc.dsh && doc.dsh.client ? doc.dsh.client : null
+  if (clientDecl === null) reasons.push('新版无前端声明（纯后端，装完不用刷页）')
+  else reasons.push('新版带前端（dsh.client.platform=' + String(clientDecl.platform || '?') + '），装完要刷新页面')
+
+  // ④ 新旧
+  const newer = cmpVersion(version, PKG_VERSION) > 0
+  reasons.push(newer ? '比当前 ' + PKG_VERSION + ' 新' : '不比当前 ' + PKG_VERSION + ' 新（等于或回退）')
+
+  return {
+    ok: true,
+    name: PKG_NAME,
+    current: PKG_VERSION,
+    version,
+    hostVersion,
+    verdict,
+    newer,
+    reasons,
+    integrity: doc.dist && typeof doc.dist.integrity === 'string' ? doc.dist.integrity : null,
+    tarball: doc.dist && typeof doc.dist.tarball === 'string' ? doc.dist.tarball : null,
+    steps: verdict === 'incompatible'
+      ? ['别装这一版：先升宿主，或等本插件发布覆盖当前宿主的版本']
+      : [
+        'dsh plugin add ' + PKG_NAME + '@' + version,
+        '重启 dsh web（agent 不能自己重启宿主）',
+        clientDecl === null ? '工具与端点立即可用' : '刷新页面以加载新版前端',
+      ],
+    note: '预演只读：没下载、没写 node_modules、没重启宿主。',
+  }
+}
+
+/**
+ * 比较 x.y.z[-pre]；返回 -1 / 0 / 1。只处理这几种形态，不引 semver 依赖。
+ * 放在模块顶层并导出，好让 scripts/selftest.mjs 直接测到真代码（而不是测一份复制品）。
+ * 规则：主次修订逐段比数字；一段为正式版、一段带预发布标记时，正式版更大。
+ */
+export function cmpVersion(a, b) {
+  const sa = String(a).split('-')
+  const sb = String(b).split('-')
+  const na = sa[0].split('.').map((n) => Number(n) || 0)
+  const nb = sb[0].split('.').map((n) => Number(n) || 0)
+  for (let i = 0; i < 3; i += 1) {
+    const x = na[i] || 0
+    const y = nb[i] || 0
+    if (x !== y) return x < y ? -1 : 1
+  }
+  if (sa.length === 1 && sb.length === 1) return 0
+  if (sa.length === 1) return 1
+  if (sb.length === 1) return -1
+  if (sa[1] === sb[1]) return 0
+  return sa[1] < sb[1] ? -1 : 1
+}
+
+function applyInner(ctx, rawConfig) {
   const cfg = Object.assign({}, DEFAULT_CONFIG, rawConfig || {})
   const collector = new Collector(cfg.tickMs)
   const agg = new Agg({
@@ -212,6 +512,288 @@ export function apply(ctx, rawConfig) {
   let lastWarnAt = 0
   let tickErrors = 0
   const startedAt = Date.now()
+
+  // ---------- 0a. 自检（backend-first：前端 = 自托管静态页，不再依赖宿主前端模块系统）----------
+  /**
+   * 为什么要有它：2026-11-29 页签在 0.2.2-rc.3 上不出现，插件侧零可观测，只能靠人眼猜。
+   * 从这天起页签是**可选**，真正的前端是 `/perf/panel` —— 由本插件自己吐 HTML，
+   * 版本适配面从「client 模块系统 + slot API + React」缩到「webServer 一个 service」。
+   */
+  const diag = {
+    plugin: {
+      name: PKG_NAME,
+      version: PKG_VERSION,
+      build: VERSION,
+      node: process.version,
+      platform: process.platform + '/' + process.arch,
+    },
+    host: { version: 'unknown', installDir: 'unknown', source: 'none' },
+    services: { tools: false, webServer: false, clientModules: false },
+    client: {
+      mode: 'self-hosted',
+      page: '/perf/panel',
+      tab: 'disabled',
+      reason: '前端走自托管静态页：不依赖 dsh.client / __DSH_BOOT__ / slot API（2026-11-29 决定）',
+    },
+    panel: { file: '', bytes: 0, readable: false },
+    gaps: [],
+    startedAt: new Date(startedAt).toISOString(),
+  }
+
+  /** 探宿主版本：多路尝试，全失败记 unknown（不算错，按能力继续跑）。 */
+  function probeHost() {
+    const out = { version: 'unknown', installDir: 'unknown', source: 'none' }
+    try {
+      const req = createRequire(import.meta.url)
+      const p = req.resolve('@deepseek-ai/dsh-client-modules/package.json')
+      // <install>/resources/app/dsh/node_modules/@deepseek-ai/dsh-client-modules/package.json
+      const root = path.resolve(path.dirname(p), '..', '..', '..')
+      out.installDir = root
+      const pkgPath = path.join(root, 'package.json')
+      if (fs.existsSync(pkgPath)) {
+        const j = JSON.parse(fs.readFileSync(pkgPath, 'utf8'))
+        if (typeof j.version === 'string') { out.version = j.version; out.source = 'package.json' }
+      }
+    } catch (error) { /* 走下一条路 */ }
+    if (out.version === 'unknown') {
+      try {
+        const root = path.resolve(PLUGIN_DIR, '..', '..', '..')
+        const pkgPath = path.join(root, 'package.json')
+        if (fs.existsSync(pkgPath)) {
+          const j = JSON.parse(fs.readFileSync(pkgPath, 'utf8'))
+          if (typeof j.name === 'string' && j.name.length > 0 && typeof j.version === 'string') {
+            out.version = j.version
+            out.installDir = root
+            out.source = 'walk-up'
+          }
+        }
+      } catch (error) { /* 保持 unknown */ }
+    }
+    // 桌面版（Electron）这条路：<安装目录>\resources\app\dsh\package.json
+    if (out.version === 'unknown' && typeof process.execPath === 'string') {
+      try {
+        const base = path.dirname(process.execPath)
+        const candidates = [
+          // <安装根>\resources\app\dsh\package.json → 上 3 级回到安装根
+          { rel: ['resources', 'app', 'dsh', 'package.json'], source: 'execPath/app/dsh', up: 4 },
+          // <安装根>\resources\app\package.json → 上 2 级回到安装根
+          { rel: ['resources', 'app', 'package.json'], source: 'execPath/app', up: 3 },
+        ]
+        for (const c of candidates) {
+          const pkgPath = path.join(base, ...c.rel)
+          if (!fs.existsSync(pkgPath)) continue
+          const j = JSON.parse(fs.readFileSync(pkgPath, 'utf8'))
+          if (typeof j.version !== 'string' || typeof j.name !== 'string') continue
+          out.version = j.version
+          out.installDir = path.resolve(path.dirname(pkgPath), ...Array(Math.max(0, c.up - 1)).fill('..'))
+          out.source = c.source
+          break
+        }
+      } catch (error) { /* 保持 unknown */ }
+    }
+    if (out.version === 'unknown') diag.gaps.push('宿主版本探测失败：版本相关判断全部跳过，只按能力运行')
+    return out
+  }
+  diag.host = probeHost()
+
+  /**
+   * 版本门：声明范围与实际宿主对照。
+   * 判出"不在范围"**不阻止运行**（降级而不是拒绝） —— 直接拒绝会让人以为插件坏了，
+   * 而实际它大概率还能用；把结论写进 gaps，人一看就知道该不该升级。
+   */
+  const ENGINE_RANGE = '>=0.2.0 <0.3.0'
+  diag.versionGate = { range: ENGINE_RANGE, ok: null, note: '' }
+  if (diag.host.version === 'unknown') {
+    diag.versionGate.note = '宿主版本未知，无法判定'
+  } else {
+    const verdict = inRange(diag.host.version, ENGINE_RANGE)
+    diag.versionGate.ok = verdict
+    if (verdict === false) {
+      diag.versionGate.note = '宿主 ' + diag.host.version + ' 不在声明范围 ' + ENGINE_RANGE + ' 内'
+      diag.gaps.push(diag.versionGate.note + '：功能仍会尝试运行，但可能与预期不符')
+    } else if (verdict === null) {
+      diag.versionGate.note = '范围写法认不出：' + ENGINE_RANGE
+      diag.gaps.push(diag.versionGate.note)
+    } else {
+      diag.versionGate.note = '宿主 ' + diag.host.version + ' 在声明范围内'
+    }
+  }
+
+  /** 自托管面板页：读 ui/panel.html（60 秒缓存），读不到给内置最小页（数据端点照常可用）。 */
+  let panelCache = { at: 0, text: '' }
+  const PANEL_FILE = path.join(PLUGIN_DIR, 'ui', 'panel.html')
+  function readPanelHtml() {
+    const now = Date.now()
+    if (panelCache.text !== '' && now - panelCache.at < 60000) return panelCache.text
+    try {
+      const text = fs.readFileSync(PANEL_FILE, 'utf8')
+      panelCache = { at: now, text }
+      diag.panel = { file: PANEL_FILE, bytes: Buffer.byteLength(text, 'utf8'), readable: true }
+      return text
+    } catch (error) {
+      diag.panel = { file: PANEL_FILE, bytes: 0, readable: false }
+      if (!diag.gaps.includes('ui/panel.html 读不到，已回退内置最小页')) {
+        diag.gaps.push('ui/panel.html 读不到，已回退内置最小页')
+      }
+      return '<!doctype html><meta charset="utf-8"><title>dsh-perf</title>'
+        + '<body style="font:13px ui-monospace,Consolas,monospace;padding:16px;line-height:1.6">'
+        + '<h3>dsh-perf 面板文件缺失</h3>'
+        + '<p>ui/panel.html 读不到。数据端点照常可用：<code>GET /perf/snapshot</code>、<code>/perf/procs</code>、<code>/perf/diag</code>。</p>'
+        + '<pre id="d">…</pre>'
+        + '<script>fetch("/perf/diag").then(function(r){return r.json()}).then(function(j){document.getElementById("d").textContent=JSON.stringify(j,null,2)}).catch(function(e){document.getElementById("d").textContent=String(e)})</script>'
+    }
+  }
+
+  /** query 参数里的数字/布尔要还原类型，否则 topN="12" 会变成字符串比较。 */
+  function coerceArg(raw) {
+    if (typeof raw !== 'string') return raw
+    if (raw === 'true') return true
+    if (raw === 'false') return false
+    if (raw !== '' && raw.trim() === raw && /^-?\d+(\.\d+)?$/.test(raw)) return Number(raw)
+    return raw
+  }
+
+  /** /perf/diag：版本、可用服务、采样规模、降级清单 —— 一行 JSON 说清"现在是什么状态"。 */
+  function diagReport() {
+    // 面板文件状态不该依赖"有没有人访问过 /perf/panel"：首次查询时自己核一遍
+    if (diag.panel.file === '') {
+      try {
+        const st = fs.statSync(PANEL_FILE)
+        diag.panel = { file: PANEL_FILE, bytes: st.size, readable: true }
+      } catch (error) {
+        diag.panel = { file: PANEL_FILE, bytes: 0, readable: false }
+        if (!diag.gaps.includes('ui/panel.html 读不到，已回退内置最小页')) {
+          diag.gaps.push('ui/panel.html 读不到，已回退内置最小页')
+        }
+      }
+    }
+    return {
+      ...diag,
+      uptimeSec: Math.round((Date.now() - startedAt) / 1000),
+      sampling: {
+        points: agg.series.length,
+        turns: agg.turnTotal,
+        toolCalls: agg.toolTotal,
+        alerts: alerts.length,
+        tickMs: cfg.tickMs,
+        engineIntervalMs: cfg.engineIntervalMs,
+      },
+      /** 依赖面清单：换宿主版本后一条命令看清"哪个能力没拿到"，带实际字节数（不是只有布尔） */
+      deps: (() => {
+        const size = (f) => {
+          try { return fs.statSync(f).size } catch (error) { return -1 }
+        }
+        const bridge = path.join(ENGINE_DIR, 'HwBridge.dll')
+        const panelBytes = size(PANEL_FILE)
+        const engineBytes = size(ENGINE_EXE)
+        const bridgeBytes = size(bridge)
+        return {
+          tools: diag.services.tools,
+          webServer: diag.services.webServer,
+          panelFile: panelBytes > 0,
+          engineExe: engineBytes > 0,
+          hwBridge: bridgeBytes > 0,
+          panelBytes: Math.max(0, panelBytes),
+          engineExeBytes: Math.max(0, engineBytes),
+          hwBridgeBytes: Math.max(0, bridgeBytes),
+          tmpDir: (() => {
+            try { return fs.statSync(TMP_DIR).isDirectory() } catch (error) { return false }
+          })(),
+        }
+      })(),
+      degraded: diag.gaps.length > 0,
+      /** 最近 10 条 tool 事件的原始结构（定位配对失败用，见 eventProbe 注释） */
+      eventProbe,
+      attribution: {
+        toolTotal: agg.toolTotal,
+        toolErrorTotal: agg.toolErrorTotal,
+        turnTotal: agg.turnTotal,
+        pendingCalls: agg.pending.size,
+        openTurns: agg.openTurns.size,
+        toolNames: [...agg.tools.keys()],
+        eventCounts: Object.fromEntries(agg.eventCounts),
+      },
+      entrypoints: {
+        panel: '/perf/panel',
+        tools: ['perf_snapshot', 'perf_series', 'perf_slow', 'perf_turns', 'perf_procs', 'perf_trace', 'perf_compare', 'perf_mark', 'perf_reset', 'perf_logs', 'perf_alerts'],
+        http: ['/perf/snapshot', '/perf/procs', '/perf/series', '/perf/turns', '/perf/slow', '/perf/logs', '/perf/alerts', '/perf/update', '/perf/diag'],
+      },
+    }
+  }
+
+  // ---------- 0a-2. 诊断报告（给人看的纯中文文件）----------
+  const DIAGNOSE_FILE = path.join(TMP_DIR, '诊断报告.txt')
+  let lastReportAt = 0
+  let lastReport = { ok: false, file: DIAGNOSE_FILE, bytes: 0 }
+
+  /**
+   * 把诊断结论落成一份纯中文报告（30 秒节流）。
+   *
+   * 为什么写文件而不是只给端点：用户遇到"插件没反应"时，第一反应是找文件，
+   * 不是开浏览器敲 /perf/diag。这份文件按「结论 → 环境 → 依赖面 → 降级项 →
+   * 常见原因 → 下一步」排，不懂 DSH 的人也能照着走。
+   */
+  /**
+   * 生成「给人看」的报告文本行。
+   * 与 `/perf/diag` 的 JSON 同源（都吃同一个 diagReport 对象），
+   * 所以"机器的准确值"和"人的解释"不会互相打架。
+   */
+  function reportLines(d) {
+    const kb = (n) => (n >= 1048576 ? (n / 1048576).toFixed(1) + ' MB' : n >= 1024 ? Math.round(n / 1024) + ' KB' : n + ' B')
+    const L = []
+    L.push('dsh-perf 诊断报告')
+    L.push('生成时间：' + new Date().toLocaleString('zh-CN'))
+    L.push('')
+    L.push('结论：' + (d.degraded ? '可以运行，但有 ' + d.gaps.length + ' 项降级（见第四节）' : '完整可用'))
+    L.push('')
+    L.push('一、环境')
+    L.push('  插件版本      ' + d.plugin.version + '（build ' + d.plugin.build + '）')
+    L.push('  宿主版本      ' + d.host.version + '（来源：' + d.host.source + '）')
+    L.push('  宿主目录      ' + d.host.installDir)
+    L.push('  运行环境      node ' + d.plugin.node + ' · ' + d.plugin.platform)
+    L.push('  声明范围      engines.dsh = ' + d.versionGate.range)
+    L.push('  版本门        ' + diagMark(d.versionGate.ok) + '  ' + d.versionGate.note)
+    L.push('')
+    L.push('二、依赖面（本插件要用到的宿主能力）')
+    L.push('  tools 服务      ' + diagMark(d.deps.tools) + '        注册 11 个 perf_* 工具用')
+    L.push('  webServer 服务  ' + diagMark(d.deps.webServer) + '        /perf/* 端点与自托管面板用')
+    L.push('  面板文件        ' + diagMark(d.deps.panelFile) + '  ' + kb(d.deps.panelBytes) + '   ' + d.panel.file)
+    L.push('  采集引擎 exe    ' + diagMark(d.deps.engineExe) + '  ' + kb(d.deps.engineExeBytes))
+    L.push('  硬件桥 DLL      ' + diagMark(d.deps.hwBridge) + '  ' + kb(d.deps.hwBridgeBytes) + '   （缺了照样能跑，只是没有温度/功耗/显存）')
+    L.push('')
+    L.push('三、运行数据')
+    L.push('  采样点 ' + d.sampling.points + ' · 轮次 ' + d.sampling.turns + ' · 工具调用 ' + d.sampling.toolCalls)
+    L.push('  归因   toolTotal=' + d.attribution.toolTotal + ' turnTotal=' + d.attribution.turnTotal
+      + ' pending=' + d.attribution.pendingCalls)
+    L.push('')
+    L.push('四、降级项')
+    if (d.gaps.length === 0) L.push('  （无）')
+    else for (let i = 0; i < d.gaps.length; i += 1) L.push('  ' + (i + 1) + '. ' + d.gaps[i])
+    L.push('')
+    L.push('五、常见原因 → 怎么办')
+    L.push('  宿主版本不在范围  → 把宿主升/降到 package.json 里 engines.dsh 声明的区间，或等插件适配版')
+    L.push('  tools 未注册      → 宿主没有 tools 服务：版本不匹配，或 profile 被重置')
+    L.push('  webServer 未注册  → 同上；此时工具仍可用，只是面板与端点不可用')
+    L.push('  面板文件缺失      → 插件目录残缺：重新安装，或从压缩包补回 ui/panel.html')
+    L.push('  采集引擎缺失      → engine\\perfcore.exe 或 HwBridge.dll 被隔离：查杀软隔离区')
+    L.push('  前端底栏不出现    → 页面 boot 清单里没有本插件：先刷新页面；仍不出就查 profile 的')
+    L.push('                      cordis.patch.yml 是否被重置成 661 B（用插件管理页禁用第三方插件会触发）')
+    L.push('')
+    L.push('六、下一步')
+    L.push('  安装前：跑插件目录下的 诊断.ps1（不依赖宿主是否已加载本插件）')
+    L.push('  安装后：GET /perf/diag 拿机器可读版；本文件给人看')
+    return L
+  }
+
+  /** 写「人看的」报告文件（30 秒节流）；机器看的走 `GET /perf/diag`。 */
+  function writeDiagnoseReport(d, force) {
+    const now = Date.now()
+    if (force !== true && now - lastReportAt < 30000) return lastReport
+    lastReportAt = now
+    lastReport = writeReport(DIAGNOSE_FILE, reportLines(d))
+    if (!lastReport.ok) console.error('[perf] 诊断报告写不了：' + lastReport.error)
+    return lastReport
+  }
 
   // ---------- 0b. 自动日志（阈值触发）+ 互斥 ----------
   /**
@@ -229,35 +811,116 @@ export function apply(ctx, rawConfig) {
     if (t === undefined) return
     autoTrack.delete(pid)
     if (t.rows.length < 2) return
+    // 2026-11-28 用户定：同一天同一进程**一个文件、追加写**（行里自带 ts/iso，
+    // 文件名不必再编码时间）。原来一段一个文件，11 小时攒了 3700+ 个。
     try {
-      fs.mkdirSync(LOGS_AUTO_DIR, { recursive: true })
-      const safe = String(t.name || 'proc').replace(/[^\w.\-]+/g, '_')
-      const trigger = t.reason === 'cpu'
-        ? 'cpu' + Math.round(t.peakCpu) + 'pct'
-        : 'mem' + Math.round(t.peakWs / 1024) + 'mb'
-      const file = path.join(
-        LOGS_AUTO_DIR,
-        'auto-' + fileStamp(t.startTs) + '-' + safe + '-pid' + pid + '-' + trigger + '.csv',
-      )
-      const lines = [
-        '# source=auto',
-        '# trigger=' + (t.reason === 'cpu' ? 'cpu >= ' + cfg.autoLogCpuPct + '%' : 'mem >= ' + cfg.autoLogMemMb + 'MB'),
-        '# peak= cpu ' + t.peakCpu + '% ws ' + Math.round(t.peakWs / 1024) + 'MB',
-        '# range=' + new Date(t.startTs).toISOString() + ' ~ ' + new Date().toISOString(),
-        'ts,iso,pid,name,cpu_pct,ws_kb,priv_kb,handles,threads',
-      ]
-      for (const r of t.rows) {
-        lines.push([r.ts, new Date(r.ts).toISOString(), r.pid, r.name, r.cpu, r.wsKb, r.privKb, r.handles, r.threads].join(','))
-      }
-      fs.writeFileSync(file, lines.join('\n') + '\n', 'utf8')
+      const r = appendSegment(LOGS_AUTO_DIR, { name: t.name, pid, startTs: t.startTs, rows: t.rows })
+      checkAutoLogSize(r)
     } catch (error) {
       console.error('[perf] 自动日志写盘失败：' + String(error && error.message))
+    }
+  }
+
+  // ---------- 自动日志体积告警（只报警，绝不停止书写）----------
+  const alerts = [] // 最近告警（内存环，供 perf_alerts 与前端红点）
+  const alertLastAt = new Map() // key -> ts，同一种告警 30 分钟内只报一次
+  const ALERTS_FILE = path.join(TMP_DIR, 'alerts.jsonl')
+  /** 未读告警标记：存在就说明有 agent 该看的东西（外部巡检脚本/定时任务读它） */
+  const ALERT_PENDING_FILE = path.join(TMP_DIR, 'alerts.pending')
+  const ALERT_DEDUP_MS = 30 * 60 * 1000
+
+  /**
+   * 记一条告警。
+   * @param {string} kind 'log-size-file' | 'write-failed'
+   * @param {string} message 给人看的一句话
+   * @param {object} detail 结构化细节（进 alerts.jsonl）
+   */
+  function raiseAlert(kind, message, detail) {
+    const key = kind + '|' + JSON.stringify(detail || {})
+    const now = Date.now()
+    const last = alertLastAt.get(key)
+    if (last !== undefined && now - last < ALERT_DEDUP_MS) return null
+    alertLastAt.set(key, now)
+    const item = { ts: now, at: stamp(now), kind, message, detail: detail || {} }
+    alerts.push(item)
+    if (alerts.length > 200) alerts.shift()
+    try {
+      fs.mkdirSync(TMP_DIR, { recursive: true })
+      fs.appendFileSync(ALERTS_FILE, JSON.stringify(item) + '\n', 'utf8')
+      // 未读标记：外部（定时任务 / AGENTS.md 钩子 / 脚本）看到这个文件就知道要叫 agent 看一眼。
+      // 读目录比读全文便宜，所以单独放一个小文件，而不是让人去 tail alerts.jsonl。
+      fs.writeFileSync(ALERT_PENDING_FILE, JSON.stringify({ at: item.at, kind, message, ts: now }) + '\n', 'utf8')
+    } catch (error) { /* 告警写不进去也不能添乱 */ }
+    return item
+  }
+
+  /**
+   * 单文件超阈值 → 报警。**不改变采样与写盘行为。**
+   * 只看单文件（用户 2026-11-28 明确）：目录总量交给 7 天保留期清理，不必盯。
+   */
+  function checkAutoLogSize(info) {
+    const fileWarn = Number(cfg.autoLogFileWarnMb) || 0
+    if (fileWarn <= 0) return
+    if (info.bytes > fileWarn * 1024 * 1024) {
+      raiseAlert('log-size-file', '单个日志文件超过 ' + fileWarn + 'MB：' + path.basename(info.file)
+        + '（' + Math.round(info.bytes / 1024 / 1024 * 10) / 10 + 'MB），继续追加写入',
+      { file: info.file, mb: Math.round(info.bytes / 1024 / 1024 * 10) / 10, limitMb: fileWarn })
+    }
+  }
+
+  /**
+   * 运行时开关：`tmp\auto-log.off` 存在 = 暂停。
+   * 带 3 秒缓存 —— 每 tick 都 statSync 一次太浪费，而人工按按钮的延迟 3 秒无感。
+   */
+  let autoPausedCache = { at: 0, paused: false }
+  function autoLogPaused() {
+    const now = Date.now()
+    if (now - autoPausedCache.at < 3000) return autoPausedCache.paused
+    let paused = false
+    try { paused = fs.existsSync(AUTO_LOG_OFF) } catch (error) { paused = false }
+    autoPausedCache = { at: now, paused }
+    return paused
+  }
+
+  /** 读写开关：enabled 省略时只查状态。 */
+  function autoLogSwitch(args) {
+    const a = args || {}
+    if (a.enabled === true) {
+      try { fs.unlinkSync(AUTO_LOG_OFF) } catch (error) { /* 本来就没有 */ }
+    } else if (a.enabled === false) {
+      try {
+        fs.mkdirSync(TMP_DIR, { recursive: true })
+        fs.writeFileSync(AUTO_LOG_OFF, 'paused at ' + stamp(Date.now()) + '\n', 'utf8')
+      } catch (error) { /* 写不进去就维持原状 */ }
+    }
+    autoPausedCache = { at: 0, paused: false }
+    const paused = autoLogPaused()
+    if (paused) autoTrack.clear() // 暂停即丢弃未落盘的那一段
+    let fileCount = null
+    if (a.withCount === true) {
+      // 只数文件（用户主动查时才做，快照每 2 秒一次不背这个账）
+      try { fileCount = fs.readdirSync(LOGS_AUTO_DIR).length } catch (error) { fileCount = 0 }
+    }
+    return {
+      ok: true,
+      /** 最终是否在写盘 = 配置允许 且 没被运行时开关暂停 */
+      enabled: cfg.autoLogEnabled && !paused,
+      configEnabled: cfg.autoLogEnabled,
+      paused,
+      flagFile: AUTO_LOG_OFF,
+      dir: LOGS_AUTO_DIR,
+      fileCount,
+      note: cfg.autoLogEnabled ? '' : '配置里 autoLogEnabled=false，运行时打开也无效；改 cordis.patch.yml 后重启才行',
     }
   }
 
   /** 每个采样 tick 调一次：判定阈值、维护自动记录、处理互斥。 */
   function autoTraceTick() {
     if (!cfg.autoLogEnabled) return
+    if (autoLogPaused()) {
+      if (autoTrack.size > 0) autoTrack.clear() // 暂停期间不留半截段
+      return
+    }
     let j = null
     try {
       const st = fs.statSync(SNAPSHOT_FILE)
@@ -360,6 +1023,11 @@ export function apply(ctx, rawConfig) {
             console.warn('[perf] 事件循环 p99 ' + point.elP99 + 'ms 超阈值 ' + cfg.warnElP99Ms +
               'ms（CPU ' + point.procCorePct + '% / RSS ' + point.rssMb + 'MB）')
           }
+          // 同时进告警（perf_alerts 能看到、页签/底栏会红）。
+          // detail 只放稳定字段：raiseAlert 用 kind+detail 去重，数值进了 detail 就永远去不了重。
+          raiseAlert('el-p99', '事件循环 p99 ' + point.elP99 + 'ms 超过 ' + cfg.warnElP99Ms
+            + 'ms —— 这一轮多半能感觉到卡（CPU ' + point.procCorePct + '% / RSS ' + point.rssMb + 'MB）',
+            { threshold: cfg.warnElP99Ms })
         }
 
         if (cfg.dir !== '') writeJsonl(point)
@@ -406,9 +1074,34 @@ export function apply(ctx, rawConfig) {
   }, 'perf: 落盘句柄')
 
   // ---------- 3. 事件归因 ----------
+  /**
+   * 事件结构探针（2026-11-29 加）：只留最近 10 条 tool/call|tool/result 的关键字段，
+   * 经 `/perf/diag` 暴露。用途是定位「事件计数在涨、但 toolTotal 不涨」这类配对失败 ——
+   * 换宿主版本时它就是第一现场，所以定位完也留着。
+   */
+  const eventProbe = []
   const offEvent = ctx.on('session/event', (session, event) => {
     try {
       const id = session && typeof session.id === 'string' ? session.id : 'unknown'
+      if (eventProbe.length < 10 && event && typeof event.type === 'string'
+        && (event.type === 'tool/call' || event.type === 'tool/result')) {
+        const d = event.data !== null && typeof event.data === 'object' ? event.data : null
+        const src = d && d.message && d.message.source !== null && typeof d.message.source === 'object'
+          ? d.message.source
+          : null
+        eventProbe.push({
+          type: event.type,
+          seq: event.seq,
+          dataKeys: d === null ? null : Object.keys(d).slice(0, 8),
+          callId: d !== null && typeof d.callId === 'string' ? d.callId : null,
+          name: d !== null && typeof d.name === 'string' ? d.name : null,
+          srcKind: src !== null && typeof src.kind === 'string' ? src.kind : null,
+          srcCallId: src !== null && typeof src.callId === 'string' ? src.callId : null,
+          pending: agg.pending.size,
+          tools: agg.tools.size,
+          total: agg.toolTotal,
+        })
+      }
       agg.onEvent(id, event)
     } catch (error) {
       console.error('[perf] 事件归因异常：' + String(error && error.message))
@@ -419,7 +1112,7 @@ export function apply(ctx, rawConfig) {
   // ---------- 4. 统一取数（UI / HTTP / tool 三处共用，避免三套口径）----------
   // ---------- 4a. 常驻引擎（插件加载即起、卸载即停）----------
   // 为什么常驻：一次性 spawn 每次要 2.7 秒（LHM 初始化），而 trace / 对比分析要反复取样。
-  // 开销实测：25.9MB 内存；250ms 间隔时 5% 单核，500ms 时约 2.5%，引擎自身扫描 1~16ms/轮。
+  // 开销实测：25.9MB 内存；250ms 间隔时 5% 逻辑核，500ms 时约 2.5%，引擎自身扫描 1~16ms/轮。
   let residentEngine = null
   let residentOwned = false
 
@@ -730,10 +1423,14 @@ function ensureGpuCounterPath() {
     // 采样间隔由常驻引擎的 cfg 决定；若调用方要求更密，临时把 interval.txt 调小（下轮生效）
     if (intervalMs < cfg.engineIntervalMs) {
       try { fs.writeFileSync(INTERVAL_FILE, String(intervalMs), 'utf8') } catch (error) { /* 忽略 */ }
+      // 引擎是下一轮才可能读到这个文件；先让出一点时间，别把开头几秒浪费在"读到同一个 ts"上
+      await new Promise((r) => setTimeout(r, Math.min(1500, cfg.engineIntervalMs + 250)))
     }
 
     // ② 采样
     const samples = []
+    /** 引擎 ts 的变化序列：用来算"引擎实际多久写一次"，而不是我们请求的间隔 */
+    const ticks = []
     const t0 = Date.now()
     const stopAt = t0 + durationSec * 1000
     let lastTs = 0
@@ -749,6 +1446,7 @@ function ensureGpuCounterPath() {
       }
       if (j.ts === lastTs) continue // 引擎还没刷新，别记重复点
       lastTs = j.ts
+      ticks.push(j.ts)
       const hits = pickTargets(j.list || [], match)
       for (const h of hits) {
         samples.push({
@@ -842,17 +1540,35 @@ function ensureGpuCounterPath() {
     }
     fs.writeFileSync(file, lines.join('\n') + '\n', 'utf8')
 
+    // 真实采样密度：按引擎 ts 的变化算（我们请求的 intervalMs 可能比引擎写得还密）
+    let effectiveIntervalMs = null
+    if (ticks.length >= 2) {
+      const diffs = []
+      for (let i = 1; i < ticks.length; i += 1) diffs.push(ticks[i] - ticks[i - 1])
+      diffs.sort((x, y) => x - y)
+      effectiveIntervalMs = diffs[Math.floor(diffs.length / 2)]
+    }
+
     return {
       ok: true,
       match,
       label,
       durationSec,
+      /** 请求的采样间隔 */
       intervalMs,
+      /** 引擎实际多久写一次快照（null = 点数不够算不出） */
+      effectiveIntervalMs,
+      /** 引擎这一窗口里刷新了几次（拿它算点数上限最准） */
+      engineWrites: ticks.length,
       format,
       file,
       sampleRows: samples.length,
       processCount: stats.length,
       stats,
+      hint: effectiveIntervalMs !== null && effectiveIntervalMs > intervalMs
+        ? '引擎每 ' + effectiveIntervalMs + 'ms 才写一次快照，请求的 ' + intervalMs
+          + 'ms 比它密：重复读到的点已跳过（不会重复计数），要更密只能调引擎的 engineIntervalMs'
+        : '采样密度与引擎一致',
     }
   }
 
@@ -909,17 +1625,88 @@ function ensureGpuCounterPath() {
         continue
       }
       const groups = summarizeGroups(rows)
+      /**
+       * 主实例的选择规则（2026-11-29 实测修正）：
+       * 原来是「内存峰值最大」，但 A/B 对照关心的正是**谁在干活** ——
+       * 实测出现过：忙等进程 CPU 100% 却因为工作集比同名的启动器小，被塞进 others，
+       * 结果两份 trace 的 main 都是 0%，对比表看不出任何差异。
+       * 改成 cpuMax 优先、内存次之。
+       */
+      const ranked = groups.slice().sort((x, y) => {
+        const dc = (y.stat.cpuMax || 0) - (x.stat.cpuMax || 0)
+        if (dc !== 0) return dc
+        return (y.stat.wsMaxKb || 0) - (x.stat.wsMaxKb || 0)
+      })
       items.push({
         file: f,
         label: f.split('\\').pop().replace(/\.(csv|jsonl)$/i, ''),
         processCount: groups.length,
-        /** 主实例（内存峰值最大）= 方案之间对齐比较的对象 */
-        main: groups.length > 0 ? groups[0] : null,
-        others: groups.slice(1, 4),
+        /** 主实例（CPU 峰值最大；并列时看内存）= 方案之间对齐比较的对象 */
+        main: ranked.length > 0 ? ranked[0] : null,
+        others: ranked.slice(1, 4),
         error: groups.length === 0 ? '没有有效数据行（全是 # 注释？）' : null,
       })
     }
     return { ok: true, dir: LOGS_MANUAL_DIR, count: items.length, items }
+  }
+
+  /**
+   * DSH 全家桶（所有 "DeepSeek Harness.exe" 进程）的合计占用。
+   *
+   * 为什么必须单独算：`process.cpuUsage()` 只覆盖**当前这个 Node/Electron 主进程的主线程**，
+   * 而桌面版 DSH 是 6 个进程（主进程 / 渲染进程 / GPU / utility…）。
+   * 用户看任务管理器、或者感觉"机器发烫"时，关心的是这 6 个的合计 ——
+   * 实测两者能差 50 倍以上（2026-11-29：主线程 3.1% vs 家族 171%）。
+   *
+   * 数据源是 FLC 引擎写的 process-snapshot.json（Win32 toolhelp32 直读），
+   * 带 1 秒缓存：底栏 3 秒一次、页签 5 秒一次，不必每次都读盘解析。
+   */
+  let familyCache = { at: 0, value: null }
+  function readFamily() {
+    const now = Date.now()
+    if (familyCache.value !== null && now - familyCache.at < 1000) return familyCache.value
+    let out = null
+    try {
+      const st = fs.statSync(SNAPSHOT_FILE)
+      const raw = fs.readFileSync(SNAPSHOT_FILE, 'utf8')
+      const j = JSON.parse(raw)
+      const list = Array.isArray(j.list) ? j.list : []
+      let cpum = 0
+      let ws = 0
+      let handles = 0
+      let threads = 0
+      let procs = 0
+      let topPid = 0
+      let topCpum = 0
+      for (let i = 0; i < list.length; i += 1) {
+        const p = list[i]
+        if (!/deepseek harness/i.test(String(p.name || ''))) continue
+        const cm = Number(p.cpum) || 0
+        cpum += cm
+        ws += Number(p.ws) || 0
+        handles += Number(p.h) || 0
+        threads += Number(p.th) || 0
+        procs += 1
+        if (cm > topCpum) { topCpum = cm; topPid = Number(p.pid) || 0 }
+      }
+      out = {
+        procs,
+        /** 逻辑核口径：100% = 1 条逻辑处理器跑满（与 perf_procs 的 cpu 列同单位） */
+        cpuCorePct: Math.round((cpum / 1000) * 10) / 10,
+        /** 全机口径：占全部逻辑核的百分比（与任务管理器「CPU」列同单位） */
+        cpuHostPct: Math.round((cpum / 1000 / (os.cpus().length || 1)) * 10) / 10,
+        wsMb: Math.round((ws / 1024) * 10) / 10,
+        handles,
+        threads,
+        topPid,
+        /** 快照新鲜度：用文件 mtime 算（引擎里那个 ts 不是 Unix 毫秒，直接减会得到几十年） */
+        ageMs: Math.max(0, now - st.mtimeMs),
+      }
+    } catch (error) {
+      out = null
+    }
+    familyCache = { at: now, value: out }
+    return out
   }
 
   function snapshot(args) {
@@ -934,9 +1721,23 @@ function ensureGpuCounterPath() {
         tickMs: cfg.tickMs,
         retainSec: cfg.retainSec,
         slowToolMs: cfg.slowToolMs,
+        /** 事件循环告警阈值（0 = 关）；诊断报告与前端要能看见当前生效值 */
+        warnElP99Ms: cfg.warnElP99Ms,
+        engineIntervalMs: cfg.engineIntervalMs,
         dir: cfg.dir === '' ? '(未落盘)' : cfg.dir,
       },
+      /** 自动日志开关状态（不含文件数，那个只在 /perf/autolog 里数） */
+      autoLog: autoLogSwitch({}),
+      /** 最近告警（前端红点用，只给最近 3 条，别把快照撑大） */
+      alerts: { count: alerts.length, latest: alerts.slice(-3).map((x) => ({ at: x.at, kind: x.kind, message: x.message })) },
       self: collector.selfReport(),
+      /**
+       * DSH 全家桶合计。⚠️ 注意与 `now.procCorePct` 的区别：
+       *   now.procCorePct = 当前 Node/Electron 主进程的**主线程**（不是整进程，更不是全部 6 个进程）
+       *   family          = 所有 "DeepSeek Harness.exe" 进程合计（Win32 直读）
+       * 两者实测能差 50 倍以上，报数时必须说清是哪一个。
+       */
+      family: readFamily(),
       tickErrors,
       sinkError: sink.error,
       ...snap,
@@ -973,7 +1774,14 @@ function ensureGpuCounterPath() {
     const a = args || {}
     const n = a.n > 0 ? a.n : 20
     const snap = agg.snapshot({ turnWindow: n })
-    return { count: snap.recentTurns.length, turns: snap.recentTurns }
+    return {
+      count: snap.recentTurns.length,
+      turns: snap.recentTurns,
+      /** 进行中的轮次：等 turn/end 才出数太晚，这里给"已经花了多久" */
+      open: snap.openTurns,
+      openCount: snap.openTurns.length,
+      note: snap.openTurns.length === 0 ? '当前没有进行中的轮次' : 'open 里的数字还在变，turn/end 之后才最终定稿',
+    }
   }
 
   function slow(args) {
@@ -992,12 +1800,14 @@ function ensureGpuCounterPath() {
     return { ok: true, mark: item, total: marks.length }
   }
 
+  // ---------- 4e. 更新通道：实现提到模块顶层（scripts/check-update.mjs 要直接调用同一份代码）----------
   // ---------- 5. HTTP：POST /perf/<endpoint> ----------
   // 与 dsh-op-log 同一套 webServer 前缀路由写法（0.1.5-rc.3 起 connection.rpc 静默失效，别再用那条路）。
   // 回包同时支持两种消费者：
   //   · RPC 信封（浏览器半用）：{ type:'server-response', rpcId, result:{ok,value} }
   //   · 裸 JSON（curl / 脚本用）：请求体里没有 rpcId 时直接回 value
   ctx.inject(['webServer'], (webCtx) => {
+    diag.services.webServer = true
     const handle = async (endpoint, args) => {
       switch (endpoint) {
         case 'snapshot': return { ok: true, value: snapshot(args) }
@@ -1006,9 +1816,24 @@ function ensureGpuCounterPath() {
         case 'slow': return { ok: true, value: slow(args) }
         case 'marks': return { ok: true, value: { marks } }
         case 'mark': return { ok: true, value: mark(args) }
+        case 'update': {
+          const mode = args !== null && typeof args === 'object' && typeof args.mode === 'string' ? args.mode : 'check'
+          if (mode === 'preview') {
+            return { ok: true, value: await previewUpdate({ ...(args || {}), hostVersion: diag.host.version }) }
+          }
+          return { ok: true, value: await checkUpdate(args) }
+        }
+        case 'autolog': return { ok: true, value: autoLogSwitch({ ...(args || {}), withCount: true }) }
+        case 'logs': return { ok: true, value: queryLogs(LOGS_AUTO_DIR, args || {}) }
+        case 'alerts': return { ok: true, value: { ok: true, count: alerts.length, list: alerts.slice(-((args || {}).limit || 50)) } }
         case 'procs': return { ok: true, value: await procsSnapshot(args) }
         case 'trace': return { ok: true, value: await traceProcess(args) }
         case 'compare': return { ok: true, value: await compareTraces(args) }
+        case 'diag': {
+          const v = diagReport()
+          const rep = writeDiagnoseReport(v)
+          return { ok: true, value: { ...v, report: rep } }
+        }
         case 'self': return { ok: true, value: { self: collector.selfReport(), sinkError: sink.error, tickErrors } }
         case 'reset': agg.reset(); return { ok: true, value: { ok: true, note: '统计已清零（采样序列保留）' } }
         case 'debug': return { ok: true, value: {
@@ -1018,7 +1843,7 @@ function ensureGpuCounterPath() {
           tools: [...agg.tools.keys()],
           eventCounts: Object.fromEntries(agg.eventCounts),
         } }
-        default: return { ok: false, error: { code: 'BAD_ENDPOINT', message: '未知端点：' + String(endpoint) + '（可用 snapshot/series/turns/slow/marks/mark/self/reset/debug）' } }
+        default: return { ok: false, error: { code: 'BAD_ENDPOINT', message: '未知端点：' + String(endpoint) + '（可用 snapshot/series/turns/slow/marks/mark/procs/trace/compare/self/reset/debug/update）' } }
       }
     }
 
@@ -1026,7 +1851,7 @@ function ensureGpuCounterPath() {
       kind: 'prefix',
       path: '/perf',
       handler: async (req, res) => {
-        const send = (status, body) => {
+        const json = (status, body) => {
           const buf = Buffer.from(JSON.stringify(body), 'utf8')
           res.writeHead(status, {
             'content-type': 'application/json; charset=utf-8',
@@ -1035,41 +1860,83 @@ function ensureGpuCounterPath() {
           })
           res.end(buf)
         }
-        if (req.method !== 'POST') { send(405, { error: '本路由只接受 POST（body 里放 args）' }); return }
+        const sendHtml = (text) => {
+          const buf = Buffer.from(text, 'utf8')
+          res.writeHead(200, {
+            'content-type': 'text/html; charset=utf-8',
+            'content-length': String(buf.byteLength),
+            'cache-control': 'no-store',
+          })
+          res.end(buf)
+        }
+        const handleSafe = async (ep, a) => {
+          try {
+            return await handle(ep, a)
+          } catch (error) {
+            // 兜底：端点内部抛异常绝不能冒泡到 webServer（未处理的 rejection 会终止宿主）
+            return { ok: false, error: { code: 'HANDLER_ERROR', message: String(error && error.message ? error.message : error) } }
+          }
+        }
+        const url = new URL(req.url === undefined ? '/perf' : req.url, 'http://localhost')
+        const endpoint = url.pathname.slice('/perf'.length).replace(/^\/+/, '')
+
+        // GET/HEAD：自托管面板页 + 只读查询（浏览器 / curl 直接能用，不必写 POST 信封）
+        if (req.method === 'GET' || req.method === 'HEAD') {
+          if (endpoint === '' || endpoint === 'panel' || endpoint === 'ui') {
+            const page = readPanelHtml()
+            if (req.method === 'HEAD') {
+              res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+              res.end()
+              return
+            }
+            sendHtml(page)
+            return
+          }
+          // 人看版：GET /perf/diag?format=text —— 纯文本，curl 直接可读（与 /perf/diag 同源）
+          if (endpoint === 'diag' && url.searchParams.get('format') === 'text') {
+            const text = reportLines(diagReport()).join('\n') + '\n'
+            const buf = Buffer.from(text, 'utf8')
+            res.writeHead(200, {
+              'content-type': 'text/plain; charset=utf-8',
+              'content-length': String(buf.byteLength),
+              'cache-control': 'no-store',
+            })
+            res.end(buf)
+            return
+          }
+          const qargs = {}
+          for (const [k, v] of url.searchParams.entries()) qargs[k] = coerceArg(v)
+          const qr = await handleSafe(endpoint, qargs)
+          if (req.method === 'HEAD') { res.writeHead(200); res.end(); return }
+          json(200, qr.ok ? qr.value : { error: qr.error })
+          return
+        }
+
+        if (req.method !== 'POST') { json(405, { error: 'GET 或 POST（POST body 里放 args）' }); return }
         const chunks = []
         for await (const chunk of req) chunks.push(chunk)
         let body
         try {
           body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')
         } catch (error) {
-          send(400, { error: 'body 不是 JSON' })
+          json(400, { error: 'body 不是 JSON' })
           return
         }
-        const url = new URL(req.url === undefined ? '/perf' : req.url, 'http://localhost')
-        const endpoint = url.pathname.slice('/perf'.length).replace(/^\/+/, '')
         const hasEnvelope = body !== null && typeof body === 'object' && typeof body.rpcId === 'string'
         const args = body !== null && typeof body === 'object'
           ? (hasEnvelope && body.payload && body.payload.args !== undefined ? body.payload.args : (body.args !== undefined ? body.args : body))
           : {}
-        let result
-        try {
-          result = await handle(endpoint, args)
-        } catch (error) {
-          // 兜底：端点内部抛异常绝不能冒泡到 webServer（未处理的 rejection 会终止宿主）
-          result = {
-            ok: false,
-            error: { code: 'HANDLER_ERROR', message: String(error && error.message ? error.message : error) },
-          }
-        }
-        if (hasEnvelope) send(200, { type: 'server-response', rpcId: body.rpcId, result })
-        else send(200, result.ok ? result.value : { error: result.error })
+        const result = await handleSafe(endpoint, args)
+        if (hasEnvelope) json(200, { type: 'server-response', rpcId: body.rpcId, result })
+        else json(200, result.ok ? result.value : { error: result.error })
       },
     }), 'perf: /perf rpc route')
-    console.log('[perf] 数据通道已注册：POST /perf/<snapshot|series|turns|slow|marks|mark|self|reset|debug>')
+    console.log('[perf] 数据通道已注册：GET|POST /perf/<snapshot|series|turns|slow|procs|trace|compare|logs|alerts|update|diag>；前端页 /perf/panel（自托管）')
   })
 
   // ---------- 6. Agent 工具（结构化 + 中文摘要）----------
   ctx.inject(['tools'], (toolCtx) => {
+    diag.services.tools = true
     /**
      * value → 中文摘要 的旁路表。
      * 为什么需要：工具的 execute 返回结构化 value（agent/外部脚本要机器可读），
@@ -1082,7 +1949,7 @@ function ensureGpuCounterPath() {
     const defs = [
       {
         name: 'perf_snapshot',
-        description: '【何时用】用户说卡、慢、卡顿、内存涨、机器变吵，或要做性能相关任务前留基线时，先调它。读取 DSH 性能快照：进程 CPU（单核/全机两种口径）、RSS/堆内存、全机 CPU 与内存、事件循环延迟 p50/p99/max、句柄数、定时器漂移、工具耗时榜（含 p50/p90/p99/失败数）、最近若干轮的开销分解（wallMs = toolMs + modelMs）。排查卡顿、内存增长、哪个工具最贵时用它。',
+        description: '【何时用】用户说卡、慢、卡顿、内存涨、机器变吵，或要做性能相关任务前留基线时，先调它。读取 DSH 性能快照：进程 CPU（逻辑核/全机两种口径；逻辑核 100% = 1 个逻辑处理器跑满，本机 16 条上限 1600%）、RSS/堆内存、全机 CPU 与内存、事件循环延迟 p50/p99/max、句柄数、定时器漂移、工具耗时榜（含 p50/p90/p99/失败数）、最近若干轮的开销分解（wallMs = toolMs + modelMs）。排查卡顿、内存增长、哪个工具最贵时用它。⚠️口径：now.procCorePct 只是**本进程主线程**（一个线程）；判断「DSH 整体吃多少」必须看 family.cpuCorePct（全部 DeepSeek Harness.exe 进程合计，实测能差 50~70 倍）；全机忙不忙看 now.sysPct。',
         parameters: {
           type: 'object',
           properties: {
@@ -1098,7 +1965,7 @@ function ensureGpuCounterPath() {
           const lines = []
           lines.push('性能快照（' + v.startedAtText + ' 起，已运行 ' + v.uptimeSec + 's，采样 ' + v.seriesLen + ' 点）')
           if (now.ts) {
-            lines.push('进程 CPU：' + now.procCorePct + '%（单核口径）/ 全机 ' + now.sysPct + '%；RSS ' + now.rssMb + 'MB，堆 ' + now.heapUsedMb + '/' + now.heapTotalMb + 'MB')
+            lines.push('进程 CPU：' + now.procCorePct + '%（逻辑核口径，100%=1 逻辑处理器）/ 全机 ' + now.sysPct + '%；RSS ' + now.rssMb + 'MB，堆 ' + now.heapUsedMb + '/' + now.heapTotalMb + 'MB')
             lines.push('事件循环：p50 ' + now.elP50 + 'ms，p99 ' + now.elP99 + 'ms，峰值 ' + now.elMax + 'ms；句柄 ' + now.handles + '；定时器漂移 ' + now.driftMs + 'ms')
           } else {
             lines.push('还没有采样点（插件刚启动或 tick 被阻塞）')
@@ -1186,7 +2053,7 @@ function ensureGpuCounterPath() {
       },
       {
         name: 'perf_procs',
-        description: '【何时用】要查「谁在吃 CPU/内存/句柄」、机器变吵、风扇起飞、有进程僵尸占内存时用（比手写 Get-Process 更全，含父 PID 与全机口径）。读**进程级**快照：由 FLINT_CHAN 写的 perfcore.exe 引擎直接问 Win32（toolhelp32 + psapi）拿到每个进程的 CPU%（单核口径）、工作集 KB、私有字节 KB、句柄数、线程数、父 PID，另附全机合计与按核数折算的全机占用。可按 cpu / mem / handles 排序取前 N。排查"哪个进程在吃资源"时用它，比 perf_snapshot 的进程内视图更细。**会按需自动启动本机 FLC 引擎（用户不用手动跑任何程序、不弹 UAC），约 2.8s 出数；引擎已在跑时直接读它的文件。**',
+        description: '【何时用】要查「谁在吃 CPU/内存/句柄」、机器变吵、风扇起飞、有进程僵尸占内存时用（比手写 Get-Process 更全，含父 PID 与全机口径）。读**进程级**快照：由 FLINT_CHAN 写的 perfcore.exe 引擎直接问 Win32（toolhelp32 + psapi）拿到每个进程的 CPU%（逻辑核口径：100% = 1 个逻辑处理器跑满，多线程可叠加，上限 = 逻辑处理器数 × 100%）、工作集 KB、私有字节 KB、句柄数、线程数、父 PID，另附全机合计与按核数折算的全机占用。可按 cpu / mem / handles 排序取前 N。排查"哪个进程在吃资源"时用它，比 perf_snapshot 的进程内视图更细。**会按需自动启动本机 FLC 引擎（用户不用手动跑任何程序、不弹 UAC），约 2.8s 出数；引擎已在跑时直接读它的文件。**',
         parameters: {
           type: 'object',
           properties: {
@@ -1307,6 +2174,92 @@ function ensureGpuCounterPath() {
           return { value: { ok: true }, content: [{ type: 'text', text: '统计已清零，采样序列保留（标记也保留）' }] }
         },
       },
+      {
+        name: 'perf_logs',
+        description: '【何时用】要查「某个时间段到底谁在吃资源」、复盘某次卡顿/渲染/编译/安装期间的进程表现时用。按时间窗检索自动日志（tmp/logs-auto，同一天同一进程一个文件、每行带 ts/iso），返回按 pid 聚合的 cpu 均值/p95/峰值、工作集首末与增长、样本数与覆盖文件数，再附时间窗内的原始行。比 grep 几千个 csv 快得多，也不用 agent 自己算时间戳。since/until 接受 ISO 时间或相对量（-30m / -2h / -90s），不给 since 就默认最近 1 小时。',
+        parameters: {
+          type: 'object',
+          properties: {
+            since: { type: 'string', description: '起点：ISO（2026-11-28T05:00:00）或相对量 -30m / -2h / -90s（默认 -1h）' },
+            until: { type: 'string', description: '终点：ISO 或相对量（默认现在）' },
+            pid: { type: 'number', description: '只看某个 pid' },
+            name: { type: 'string', description: '进程名子串（大小写不敏感）' },
+            minCpu: { type: 'number', description: '只要 cpu ≥ 该值的行（逻辑核口径，100 = 1 条逻辑处理器）' },
+            limit: { type: 'number', description: '返回原始行上限（默认 200，最大 20000）' },
+            maxFiles: { type: 'number', description: '最多扫多少个文件（默认 400，按最近写入优先）' },
+          },
+          required: [],
+        },
+        async execute(args) {
+          const a = args || {}
+          const r = queryLogs(LOGS_AUTO_DIR, a)
+          if (!r.ok) throw new Error(r.error)
+          const lines = []
+          lines.push('时间窗：' + r.window.sinceText + ' ~ ' + r.window.untilText)
+          lines.push('目录：' + r.dir + '（共 ' + r.files + ' 个文件，扫了最近 ' + r.scanned
+            + ' 个' + (r.truncatedScan ? '，已截断' : '') + '）')
+          lines.push('匹配：' + r.matchedRows + ' 行 / ' + r.groupCount + ' 个进程')
+          if (r.groups.length > 0) {
+            lines.push('')
+            lines.push('pid | 进程 | 样本 | cpu均值 | p95 | 峰值 | 工作集(MB) 首→末 | 文件数')
+            for (const g of r.groups.slice(0, 15)) {
+              lines.push([
+                g.pid, g.name, g.samples, g.cpuAvg + '%', g.cpuP95 + '%', g.cpuMax + '%',
+                Math.round(g.wsFirstKb / 1024) + '→' + Math.round(g.wsLastKb / 1024)
+                  + (g.wsDeltaKb === 0 ? '' : (g.wsDeltaKb > 0 ? ' (+' : ' (') + Math.round(g.wsDeltaKb / 1024) + ')'),
+                g.files,
+              ].join(' | '))
+            }
+            if (r.groups.length > 15) lines.push('… 还有 ' + (r.groups.length - 15) + ' 个进程（看 groups 字段）')
+          }
+          if (r.rows.length > 0) {
+            lines.push('')
+            lines.push('原始行（' + r.rows.length + (r.rowsTruncated ? ' / 共 ' + r.matchedRows : '') + '，取最后 30 条）：')
+            for (const row of r.rows.slice(-30)) {
+              lines.push(new Date(row.ts).toISOString().slice(11, 23) + ' pid' + row.pid + ' ' + row.name
+                + ' cpu' + row.cpu + '% ws' + Math.round(row.wsKb / 1024) + 'MB h' + row.handles)
+            }
+          }
+          return { value: r, content: [{ type: 'text', text: lines.join('\n') }] }
+        },
+      },
+      {
+        name: 'perf_alerts',
+        description: '【何时用】要确认「有没有出过告警」（日志文件过大、目录过大、写盘失败）、或定时巡检时用。读插件自己记的告警（内存环 + tmp/alerts.jsonl），可选按时间过滤或清空。告警只报警、不停止书写——看到告警说明该清日志或调阈值，采样本身没停。',
+        parameters: {
+          type: 'object',
+          properties: {
+            limit: { type: 'number', description: '返回最近 N 条（默认 20）' },
+            since: { type: 'string', description: '只看这个时间之后的告警（ISO 或 -2h）' },
+            clear: { type: 'boolean', description: '清空内存告警并清空 alerts.jsonl（默认 false）' },
+          },
+          required: [],
+        },
+        async execute(args) {
+          const a = args || {}
+          if (a.clear === true) {
+            alerts.length = 0
+            alertLastAt.clear()
+            try { fs.writeFileSync(ALERTS_FILE, '', 'utf8') } catch (error) { /* 忽略 */ }
+            try { fs.unlinkSync(ALERT_PENDING_FILE) } catch (error) { /* 本来就没有 */ }
+          }
+          const since = a.since !== undefined ? parseTime(a.since, Date.now()) : null
+          const limit = Math.max(1, Math.min(200, Number(a.limit) || 20))
+          const list = alerts.filter((x) => since === null || x.ts >= since).slice(-limit).reverse()
+          const st = scanStats(LOGS_AUTO_DIR)
+          const lines = []
+          lines.push('自动日志目录：' + st.files + ' 个文件 / ' + Math.round(st.bytes / 1024 / 1024 * 10) / 10 + ' MB'
+            + (st.biggest !== null ? '（最大 ' + st.biggest.name + ' ' + Math.round(st.biggest.bytes / 1024) + 'KB）' : ''))
+          lines.push('告警总数（内存环）：' + alerts.length + (a.clear === true ? '（已清空）' : ''))
+          if (list.length === 0) {
+            lines.push('没有告警 ✅')
+          } else {
+            lines.push('')
+            for (const x of list) lines.push(x.at + ' [' + x.kind + '] ' + x.message)
+          }
+          return { value: { ok: true, count: alerts.length, list, stats: st }, content: [{ type: 'text', text: lines.join('\n') }] }
+        },
+      },
     ]
 
     toolCtx.effect(() => {
@@ -1344,5 +2297,55 @@ function ensureGpuCounterPath() {
 
   ctx.effect(() => () => collector.dispose(), 'perf: 采集器释放')
 
-  console.log('[perf] 已启动 ' + VERSION + '（tick ' + cfg.tickMs + 'ms，保留 ' + cfg.retainSec + 's，慢工具阈值 ' + cfg.slowToolMs + 'ms' + (cfg.dir === '' ? '，未落盘)' : '，落盘到 ' + cfg.dir + ')'))
+  // 启动横幅：一行说清「跑起来了 / 什么版本 / 哪些能力拿到了 / 有没有降级」
+  console.log('[perf] v' + PKG_VERSION + ' 已加载 · 宿主 ' + diag.host.version
+    + ' · tools=' + (diag.services.tools ? 'ok' : 'MISSING')
+    + ' · webServer=' + (diag.services.webServer ? 'ok' : 'MISSING')
+    + (diag.gaps.length === 0 ? ' · 无降级' : ' · 降级 ' + diag.gaps.length + ' 项 → GET /perf/diag'))
+
+  // 启动 5 秒后写一份给人看的诊断报告（此时 service 注入已定型）
+  const reportTimer = setTimeout(() => {
+    try { writeDiagnoseReport(diagReport(), true) } catch (error) { /* 报告不能成为故障源 */ }
+  }, 5000)
+  if (typeof reportTimer.unref === 'function') reportTimer.unref()
+}
+
+/**
+ * 对外入口：包一层，插件起不来时至少留下一份人看得懂的报告。
+ *
+ * 注意这里**必须 rethrow** —— 吞掉异常会让宿主的插件状态显示"正常"、
+ * 而实际一个工具都没注册，反而更难查。
+ */
+export function apply(ctx, rawConfig) {
+  try {
+    return applyInner(ctx, rawConfig)
+  } catch (error) {
+    const file = path.join(PLUGIN_DIR, 'tmp', '诊断报告.txt')
+    try {
+      fs.mkdirSync(path.dirname(file), { recursive: true })
+      writeReport(file, [
+        'dsh-perf 启动失败',
+        '时间：' + new Date().toLocaleString('zh-CN'),
+        '插件版本：' + PKG_VERSION + '（build ' + VERSION + '）',
+        '宿主进程：' + String(process.execPath),
+        'Node：' + process.version + ' · ' + process.platform + '/' + process.arch,
+        '',
+        '原因：',
+        '  ' + describeError(error),
+        '',
+        '怎么办：',
+        '  1. 先看上面的原因。若是「某个 API 不存在 / 不是函数」，说明当前宿主版本与本插件不匹配',
+        '  2. 跑插件目录下的 诊断.ps1 —— 它独立检查宿主版本、profile 配置、依赖文件，',
+        '     不依赖宿主是否成功加载本插件',
+        '  3. 临时停用：把 profile 的 cordis.patch.yml 里 perf-probe 那段注掉，再重启宿主',
+        '',
+        '完整堆栈：',
+        String(error && error.stack ? error.stack : error),
+      ])
+    } catch (e2) {
+      // 报告都写不了，只能打日志
+    }
+    console.error('[perf] 启动失败：' + describeError(error))
+    throw error
+  }
 }

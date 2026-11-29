@@ -17,6 +17,10 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { readTraceRows, summarizeRows, summarizeGroups, pickTargets } from '../lib/trace-rows.js'
+import { dayKey, autoFileName, appendSegment, scanStats, queryLogs, parseTime } from '../lib/logstore.js'
+// 直接 import 宿主半拿真代码里的 cmpVersion（不是复制一份来测）
+import { cmpVersion } from '../host.js'
+import { describeError, writeReport, mark } from '../lib/diagnose.js'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.resolve(HERE, '..')
@@ -106,6 +110,11 @@ if (!fs.existsSync(snapFile)) {
       && snap.hw.gpu_util >= 0 && snap.hw.gpu_util <= 100, 'gpu_util=' + (snap.hw ? snap.hw.gpu_util : 'none'))
     const target = pickTargets(snap.list, 'exe')
     check('matcher works on live data', target.length > 0, 'matched ' + target.length)
+    // 32 位有符号截断回归防护：SIZE_T 拆成 lo/hi 两个 int 槽时，>2GB 的进程会报负数
+    // （2026-11-28 实测 python.exe 报 -789892 KB，引擎已用 mem_kb() 按无符号还原）
+    const negRows = snap.list.filter((p) => Number(p.ws) < 0 || Number(p.priv) < 0)
+    check('no negative ws/priv (32-bit signed truncation)', negRows.length === 0,
+      negRows.length + ' rows negative, e.g. ' + (negRows[0] ? negRows[0].name + ' ws=' + negRows[0].ws + ' priv=' + negRows[0].priv : 'none'))
     if (target.length > 0) {
       const one = target[0]
       check('live row has all 8 fields', one.pid !== undefined && one.ppid !== undefined && one.name !== undefined
@@ -115,6 +124,141 @@ if (!fs.existsSync(snapFile)) {
   }
 }
 
+console.log('== version comparison (update channel) ==')
+check('0.1.2 > 0.1.1', cmpVersion('0.1.2', '0.1.1') === 1)
+check('0.1.1 == 0.1.1', cmpVersion('0.1.1', '0.1.1') === 0)
+check('0.1.10 > 0.1.9 (numeric, not lexical)', cmpVersion('0.1.10', '0.1.9') === 1)
+check('1.0.0 > 0.99.99', cmpVersion('1.0.0', '0.99.99') === 1)
+check('0.2.0-rc.1 < 0.2.0 (prerelease is smaller)', cmpVersion('0.2.0-rc.1', '0.2.0') === -1)
+check('0.2.0-rc.2 > 0.2.0-rc.1', cmpVersion('0.2.0-rc.2', '0.2.0-rc.1') === 1)
+check('0.0.0 < 0.1.1 (the npm placeholder tag)', cmpVersion('0.0.0', '0.1.1') === -1)
+
+console.log('== client contract (module id / slot / manifest) ==')
+const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'))
+const clientSrc = fs.readFileSync(path.join(ROOT, 'client.js'), 'utf8')
+const hostSrc = fs.readFileSync(path.join(ROOT, 'host.js'), 'utf8')
+
+// 模块 id 必须等于包名：宿主按 manifest name 建 boot 图 entry，不一致 → 前端永远不出现（2026-11-29 踩过）
+const mId = /__ModuleLoader__\.load\(\{[\s\S]{0,200}?id:\s*'([^']+)'/.exec(clientSrc)
+check('client.js declares a module id', mId !== null)
+if (mId !== null) {
+  check('client module id === package.json name', mId[1] === pkg.name, 'id=' + mId[1] + ' name=' + pkg.name)
+}
+
+// 前端只占 shell.bottom 一行（页签已从设计移除）
+check('client registers shell.bottom', clientSrc.indexOf("'shell.bottom'") >= 0)
+check('client does NOT register a conversation view (tab removed)', clientSrc.indexOf("name: 'conversation.view'") < 0 && clientSrc.indexOf('name: "conversation.view"') < 0)
+check('client reads data from /perf/snapshot', clientSrc.indexOf('/perf/snapshot') >= 0)
+
+// manifest 声明：engines / dsh.client / testedOn
+check('package.json declares engines.dsh', !!(pkg.engines && typeof pkg.engines.dsh === 'string'), JSON.stringify(pkg.engines || null))
+check('package.json declares dsh.client.platform=web', !!(pkg.dsh && pkg.dsh.client && pkg.dsh.client.platform === 'web'))
+check('package.json dsh.testedOn is a non-empty list', Array.isArray(pkg.dsh && pkg.dsh.testedOn) && pkg.dsh.testedOn.length > 0)
+
+// 更新通道：不能只有"查"，必须有只读预演
+check('host.js exports previewUpdate (read-only preview)', hostSrc.indexOf('export async function previewUpdate') >= 0)
+check('update endpoint supports mode=preview', hostSrc.indexOf("mode === 'preview'") >= 0)
+
+console.log('== diagnostics contract (人看的 / 机器看的) ==')
+// 机器看的：/perf/diag 的 JSON 必须带这些字段
+check('host.js has diagReport()', hostSrc.indexOf('function diagReport(') >= 0)
+check('host.js has reportLines() (human text)', hostSrc.indexOf('function reportLines(') >= 0)
+check('host.js writes tmp\\诊断报告.txt', hostSrc.indexOf("'诊断报告.txt'") >= 0)
+check('/perf/diag?format=text serves plain text', hostSrc.indexOf("format') === 'text'") >= 0)
+check('startup banner prints version + services', hostSrc.indexOf('已加载 · 宿主') >= 0)
+// 插件起不来时也要留报告：apply 必须包一层
+check('apply is wrapped (applyInner + rethrow)', hostSrc.indexOf('function applyInner(') >= 0 && hostSrc.indexOf('throw error') > hostSrc.indexOf('function applyInner('))
+// 版本门
+check('host version gate uses engines range', hostSrc.indexOf("const ENGINE_RANGE = '>=0.2.0 <0.3.0'") >= 0)
+check('probeHost tries process.execPath path', hostSrc.indexOf('execPath') >= 0)
+// mark() 名字撞车回归：host.js 里 perf_mark 工具也叫 mark，诊断符号必须走别名
+check('reportLines uses diagMark (not shadowed by perf_mark)', hostSrc.indexOf('diagMark(d.') >= 0)
+check('perf_mark tool function still exists as mark()', hostSrc.indexOf('function mark(args)') >= 0)
+// 宿主目录必须回到安装根（trailing resources 少一级是实测过的 bug）
+check('probeHost walks to install root (up:4 for resources/app/dsh)', hostSrc.indexOf('up: 4') >= 0)
+
+// 人看的：diagnose.js 三个函数
+check('diagnose.describeError keeps the message', describeError(new Error('boom')).indexOf('boom') >= 0)
+check('diagnose.describeError survives null', typeof describeError(null) === 'string')
+check('diagnose.writeReport writes a file', (() => {
+  const f = path.join(ROOT, 'tmp', '_selftest-report.txt')
+  const r = writeReport(f, ['a', 'b'])
+  const ok = r.ok && fs.existsSync(f) && fs.readFileSync(f, 'utf8').indexOf('b') >= 0
+  try { fs.rmSync(f, { force: true }) } catch (error) { /* 忽略 */ }
+  return ok
+})())
+check('diagnose.mark renders three states', mark(true) === '✓' && mark(false) === '✗' && mark(null) === '?')
+
+// 前端版本常量必须与 package.json 一致（否则 Console 里的自报版本会骗人）
+const mClientVer = /const CLIENT_VERSION = '([^']+)'/.exec(clientSrc)
+check('client.js declares CLIENT_VERSION', mClientVer !== null)
+if (mClientVer !== null) {
+  check('client CLIENT_VERSION === package.json version', mClientVer[1] === pkg.version, 'client=' + mClientVer[1] + ' pkg=' + pkg.version)
+}
+check('client.js logs its own load (DevTools evidence)', clientSrc.indexOf('[dsh-perf] client loaded') >= 0)
+
+// 安装前置：诊断脚本 + 文档必须都提到它
+const diagPs1 = path.join(ROOT, 'diagnose.ps1')
+check('diagnose.ps1 exists', fs.existsSync(diagPs1))
+if (fs.existsSync(diagPs1)) {
+  const ps1 = fs.readFileSync(diagPs1, 'utf8')
+  check('diagnose.ps1 checks engines range', ps1.indexOf('In-Range') >= 0)
+  check('diagnose.ps1 checks profile patch mount', ps1.indexOf('perf-probe') >= 0)
+  const bytes = fs.readFileSync(diagPs1)
+  check('diagnose.ps1 has UTF-8 BOM (PS 5.1 needs it)', bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf)
+}
+const readmeSrc = fs.readFileSync(path.join(ROOT, 'README.md'), 'utf8')
+const detailSrc = fs.readFileSync(path.join(ROOT, 'docs', 'DETAIL.md'), 'utf8')
+check('README tells users to run diagnose.ps1 before install', readmeSrc.indexOf('先跑环境诊断') >= 0 && readmeSrc.indexOf('diagnose.ps1') >= 0)
+check('DETAIL has "Before you install" section', detailSrc.indexOf('Before you install') >= 0)
+
+console.log('== log store: naming / append / query (v0.1.3 一天一文件) ==')
+const logDir = path.join(ROOT, 'tmp', '_selftest-logs')
+fs.rmSync(logDir, { recursive: true, force: true })
+{
+  const t0 = Date.parse('2026-11-28T05:00:00Z')
+  check('dayKey 按本地日', dayKey(t0) === '20261128', 'got ' + dayKey(t0))
+  check('文件名同天同 pid 唯一', autoFileName('DeepSeek Harness.exe', 13516, t0) === 'auto-20261128-DeepSeek_Harness.exe-pid13516.csv',
+    'got ' + autoFileName('DeepSeek Harness.exe', 13516, t0))
+  check('进程名转义非法字符', autoFileName('a/b c.exe', 7, t0).indexOf('a_b_c.exe') > 0)
+
+  // 追加：两次写同一个文件，header 只出现一次
+  const seg = (ts, cpu) => ({ name: 'demo.exe', pid: 42, startTs: t0, rows: [{ ts, pid: 42, name: 'demo.exe', cpu, wsKb: 1024, privKb: 512, handles: 3, threads: 2 }] })
+  const w1 = appendSegment(logDir, seg(t0 + 1000, 10))
+  const w2 = appendSegment(logDir, seg(t0 + 2000, 300))
+  check('第一次创建文件', w1.created === true && w1.rows === 1)
+  check('第二次追加到同一文件', w2.created === false && w2.file === w1.file, 'files=' + (w2.file === w1.file))
+  const text = fs.readFileSync(w2.file, 'utf8')
+  const headerCount = text.split('\n').filter((l) => l.startsWith('ts,iso,')).length
+  const dataLines = text.split('\n').filter((l) => l.trim() !== '' && !l.startsWith('#'))
+  check('header 只写一次', headerCount === 1, 'headers=' + headerCount)
+  check('两段数据都留在同一文件', dataLines.length === 3, 'header+rows=' + dataLines.length)
+
+  // 查询：时间窗 + 聚合
+  const q1 = queryLogs(logDir, { since: t0, until: t0 + 9000 })
+  check('按时间窗查到 2 行', q1.matchedRows === 2, 'got ' + q1.matchedRows)
+  check('聚合出 1 个进程', q1.groupCount === 1, 'got ' + q1.groupCount)
+  check('cpu 峰值 = 300', q1.groups[0].cpuMax === 300, 'got ' + q1.groups[0].cpuMax)
+  check('cpu 均值 = 155', q1.groups[0].cpuAvg === 155, 'got ' + q1.groups[0].cpuAvg)
+  const q2 = queryLogs(logDir, { since: t0, until: t0 + 9000, minCpu: 100 })
+  check('minCpu 过滤生效', q2.matchedRows === 1 && q2.groups[0].cpuMax === 300, 'rows=' + q2.matchedRows)
+  const q3 = queryLogs(logDir, { since: t0 + 5000, until: t0 + 9000 })
+  check('窗外时间查不到', q3.matchedRows === 0, 'rows=' + q3.matchedRows)
+
+  // 相对时间
+  const nowMs = Date.parse('2026-11-28T12:00:00Z')
+  check('parseTime -30m', parseTime('-30m', nowMs) === nowMs - 30 * 60000)
+  check('parseTime -2h', parseTime('-2h', nowMs) === nowMs - 2 * 3600000)
+  check('parseTime ISO', parseTime('2026-11-28T00:00:00Z', nowMs) === Date.parse('2026-11-28T00:00:00Z'))
+  check('parseTime 垃圾输入返回 null', parseTime('不是时间', nowMs) === null)
+
+  // 大文件告警阈值（只算统计，不触发写盘）
+  const st = scanStats(logDir)
+  check('scanStats 统计到 1 个文件', st.files === 1 && st.bytes > 0, 'files=' + st.files + ' bytes=' + st.bytes)
+}
+fs.rmSync(logDir, { recursive: true, force: true })
+
 console.log('')
 console.log('result: ' + pass + ' passed, ' + fail + ' failed')
 process.exit(fail === 0 ? 0 : 1)
+

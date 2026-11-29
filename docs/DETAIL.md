@@ -1,5 +1,32 @@
 # Performance probe (dsh-perf)
 
+## Before you install
+
+Run the bundled checker first. It is strictly read-only and does **not** require the plugin to be
+installed already, so it can be run on a machine that has never seen this package:
+
+    powershell -NoProfile -ExecutionPolicy Bypass -File 诊断.ps1
+    powershell -NoProfile -ExecutionPolicy Bypass -File 诊断.ps1 -Port <host port>   # also probes the endpoint
+
+Exit codes: `0` environment is suitable, `1` blocking problem (fix it before installing),
+`2` usable but degraded.
+
+It verifies, in order: Windows platform; where the host is installed and **its exact version**;
+whether that version falls inside this package's `engines.dsh` range; the plugin files including
+engine and DLL sizes; whether the profile's `cordis.patch.yml` mounts the plugin at all; whether
+`node_modules` resolves the package name; and, when `-Port` is given, whether `GET /perf/diag`
+answers.
+
+The most common blocker is the **host version**. This build was verified only on `0.2.2-rc.3`;
+the declared range is `>=0.2.0 <0.3.0`, but untested versions are not guaranteed to behave.
+If the checker reports that the host is outside the declared range, do not install — upgrade or
+downgrade the host first, or wait for a matching plugin release.
+
+After installation the plugin emits the same diagnosis in two forms, from one source:
+`GET /perf/diag` returns machine-readable JSON, `GET /perf/diag?format=text` returns the
+human-readable text over HTTP, and `tmp\诊断报告.txt` is the human-readable file on disk
+(written at startup and on every `/perf/diag` query, throttled to once per 30 s).
+
 ## What it answers
 
 - Which process is eating CPU or memory right now, in full detail (PID, parent PID, CPU%, working set, private bytes, handles, threads)?

@@ -1,11 +1,11 @@
 {
   "name": "@linlveo/dsh-perf",
-  "version": "0.1.1",
+  "version": "0.2.1",
   "type": "module",
   "publishConfig": {
     "access": "public"
   },
-  "description": "DSH 性能侦测台：三层采样（进程内事件循环/工具与轮次开销归因、进程级 Win32 原生引擎、硬件温度功耗显存与 GPU 利用率），提供 9 个 perf_* 工具、侧栏页签与 POST /perf/* 端点；引擎为 FLINT_CHAN 写的 31KB 原生 exe，零运行时依赖。",
+  "description": "DSH 性能侦测台：三层采样（进程内事件循环/工具与轮次开销归因、进程级 Win32 原生引擎、硬件温度功耗显存与 GPU 利用率），提供 11 个 perf_* 工具、自托管面板 /perf/panel 与 GET|POST /perf/* 端点。前端不依赖宿主前端模块系统（无 dsh.client 声明），引擎为 FLINT_CHAN 写的 31KB 原生 exe，零运行时依赖。",
   "keywords": [
     "dsh",
     "dsh-plugin",
@@ -20,11 +20,14 @@
     "性能"
   ],
   "license": "MIT",
+  "engines": {
+    "dsh": ">=0.2.0 <0.3.0"
+  },
   "main": "host.js",
   "exports": {
     ".": "./host.js",
     "./host.js": "./host.js",
-    "./client": "./lib/client.js",
+    "./client": "./client.js",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg",
     "./cordis.patch.yml": "./cordis.patch.yml",
@@ -32,17 +35,25 @@
   },
   "files": [
     "host.js",
-    "lib/client.js",
+    "client.js",
+    "ui/panel.html",
+    "diagnose.ps1",
     "lib/collector.js",
     "lib/aggregate.js",
+    "lib/diagnose.js",
     "cordis.patch.yml",
     "locale/en.json",
     "locale/zh.json",
     "docs/DETAIL.md",
+    "docs/DESIGN-v2.md",
     "icon.svg",
     "README.md",
     "lib/trace-rows.js",
+    "lib/logstore.js",
     "scripts/selftest.mjs",
+    "scripts/check-update.mjs",
+    "scripts/demo-load.mjs",
+    "scripts/live-test.mjs",
     "engine/perfcore.exe",
     "engine/perfcore-admin.exe",
     "engine/HwBridge.dll",
@@ -54,7 +65,13 @@
     },
     "client": {
       "platform": "web",
-      "immediately": false
+      "immediately": true
+    },
+    "testedOn": [
+      "0.2.2-rc.3"
+    ],
+    "contractAudit": {
+      "0.2.2-rc.5": "离体审计通过（2026-11-30，未实机冒烟）：官方升级指南 rc.3→rc.4→rc.5 仅两条无关变更（拒答错误码改名、网页搜索默认提供方）；session/event 签名、dsh.client 声明、slots 机制三处契约均未变"
     }
   }
 }
