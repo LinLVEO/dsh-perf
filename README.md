@@ -7,7 +7,7 @@
 > 现在 DSH 内只挂 `shell.bottom` 一行状态条（5 KB），真正的面板由插件自己吐 HTML，
 > 版本适配面从「client 模块 + slot API + React」缩到「`tools` + `webServer` 两个 service」。
 
-`v0.2.1` ｜ Windows x64 ｜ **零运行时依赖**（引擎是原生 exe）｜ 常驻 ~1.2 GB 是 DSH 全家（6 个进程），插件自身 ~40 MB / 约 2% 逻辑核
+`v0.2.2` ｜ Windows x64 ｜ **零运行时依赖**（引擎是原生 exe）｜ 常驻 ~1.2 GB 是 DSH 全家（6 个进程），插件自身 ~40 MB / 约 2% 逻辑核
 
 ---
 
@@ -268,7 +268,18 @@ perf_compare labels:["改前","改后"]
 | `perf_logs` | **查某个时间段谁在吃资源**（复盘卡顿/渲染/安装） | `since` `until` `pid` `name` `minCpu` `limit` | 按 pid 聚合的 cpu 均值/p95/峰值、工作集首末、样本数、覆盖文件数 + 时间窗内原始行 |
 | `perf_alerts` | 确认有没有出过告警、定时巡检 | `limit` `since` `clear` | 日志文件/目录超阈值、写盘失败等告警 + 日志目录概览 |
 
-> 另有 `POST /perf/debug`（内部状态与配置）、`POST /perf/update`（查 npm 新版）、`POST /perf/autolog`（自动写盘开关）、`POST /perf/logs`（同 `perf_logs`）、`POST /perf/alerts` 五个**端点**，都不是工具。
+> **HTTP 通道与工具是同一份数据的两个入口**。全部端点（`GET` 带 query，或 `POST` 带 JSON body）：
+>
+> | 端点 | 对应工具 / 用途 |
+> |---|---|
+> | `snapshot` `series` `turns` `slow` `procs` `trace` `compare` | 与同名 `perf_*` 工具等价 |
+> | `marks` / `mark` | 读 / 写性能标记 |
+> | `logs` / `alerts` | 与 `perf_logs` / `perf_alerts` 等价 |
+> | `reset` / `self` / `debug` | 清统计 / 采集器自耗 / 内部状态与配置 |
+> | `autolog` | 自动写盘开关与文件计数 |
+> | `update` | 查 npm 新版；`?mode=preview` 预演某版本是否适配当前宿主 |
+> | `diag` | 自检报告；`?format=text` 返回纯文本 |
+> | `panel` | 自托管面板页（HTML，非 JSON） |
 >
 > `perf_logs` 的 `since`/`until` 接受 ISO 或相对量 `-30m` / `-2h` / `-90s`，不给 `since` 默认最近 1 小时。它读的是 `tmp\logs-auto` 里的**按天文件**（一天一进程一个文件），自带时间过滤与聚合，不用 agent 去 grep 成千上万个 csv。
 
@@ -519,23 +530,33 @@ dsh plugin add @linlveo/dsh-perf@0.1.3 --profile desktop   # 指定 profile
 
 ```
 dsh-perf/
-  host.js                   Host 半：采集聚合 + /perf/* 端点 + 11 个工具 + 自动日志
+  host.js                   Host 半：采集聚合 + /perf/* 端点 + 11 个工具 + 自动日志 + 自检
+  client.js                 前端：只挂 shell.bottom 一行（全 ASCII，避免编码问题）
+  ui/panel.html             自托管面板（完整数据，不经过宿主前端模块系统）
+  diagnose.ps1              安装前环境诊断（只读，七项检查，退出码 0/1/2）
   lib/
-    client.js               前端页签（全 ASCII，避免编码问题）
-    collector.js            进程内指标（事件循环/CPU/内存/句柄）
-    aggregate.js            工具与轮次归因
-    trace-rows.js           trace 解析/统计纯函数（可离线测）
+    collector.js            进程内指标（事件循环 / CPU / 内存 / 句柄）
+    aggregate.js            工具与轮次归因（含进行中轮次）
+    trace-rows.js           trace 解析 / 统计纯函数（可离线测）
+    logstore.js             日志存储与时间窗检索
+    diagnose.js             诊断文本组装与落盘（人看的那份）
   engine/
     perfcore.exe            采集引擎（FLINT_CHAN 写的，31 KB，零运行时）
-    perfcore-admin.exe      提权版（读 CPU 温度/频率/功耗）
     HwBridge.dll            硬件桥（LHM 编成的原生 DLL，必须与 exe 同目录）
-  scripts/selftest.mjs      离线自检（36 条断言，退出码 0/1）
+    perfcore-admin.exe      历史遗留：带 requireAdministrator，本插件不再调用
+  scripts/selftest.mjs      离线自检（84 条断言，退出码 0/1）
   scripts/check-update.mjs  手动跑一次更新检查（复用 host.js 的同一份 checkUpdate）
+  scripts/live-test.mjs     对着运行中的宿主逐项打端点
+  scripts/demo-load.mjs     负载生成器（live-test 内部也用）
   locale/{zh,en}.json
   cordis.patch.yml          配置补丁（bundle 入口）
-  docs/DETAIL.md            实现细节
-  tmp/                      运行时：快照 / 开关文件 / 日志（随插件目录清理）
+  docs/DETAIL.md            实现细节（英文）
+  docs/DESIGN-v2.md         设计基线与分阶段计划（中文）
+  tmp/                      运行时：快照 / 开关文件 / 日志 / 诊断报告（不入库）
 ```
+
+> `engine\` 下以 `*.bak-*` 结尾的是引擎历史版本，不入库；以管理员运行时 LHM 还会在这里释放
+> `perfcore.sys`（WinRing0 驱动），同样是运行时产物。
 
 ---
 
@@ -549,7 +570,7 @@ hlc.exe perfcore.fl                 # → perfcore.exe（纯自产机器码 PE�
 copy perfcore.exe <插件目录>\engine\
 
 # 前端/Host 改动
-# · lib\client.js  → 刷新页面即可
+# · client.js / ui\panel.html → 刷新页面即可
 # · host.js        → 必须重启 dsh web（Host 模块已加载进内存，热重载不重新 import）
 
 # 自检（离线，测纯函数 + 快照契约，不碰网络）
