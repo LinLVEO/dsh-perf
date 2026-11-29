@@ -19,7 +19,7 @@
 
 **它回答什么**
 
-| 你说 | 它给 |
+| 问题 | 数据来源 |
 |---|---|
 | 怎么这么卡 | 这轮慢在模型还是工具（`perf_turns`，含**进行中**这轮） |
 | 谁在吃资源 | 全机进程排名 + 父 PID（`perf_procs`） |
@@ -71,7 +71,7 @@ dsh plugin --profile web add @linlveo/dsh-perf
 | **进程级 / 系统级** | `engine\perfcore.exe`（FLINT_CHAN 写的 **31 KB** 原生 exe） | `CreateToolhelp32Snapshot` + `GetProcessTimes` + `psapi` + `GetSystemTimes` | 1000 ms，单轮扫描 **16 ms** |
 | **硬件级** | `engine\HwBridge.dll`（LibreHardwareMonitor 编成的原生 DLL）+ PDH | ADL / PDH 计数器 / Ring0 MSR（需提权） | 同引擎 |
 
-为什么不用 Node 自己去 `wmic` / `tasklist`：**那会让被测对象变成测量者本身**——起子进程测开销，测出来的开销就是你自己。
+为什么不用 Node 自己去 `wmic` / `tasklist`：**那会让被测对象变成测量者本身**——起子进程测开销，测出来的开销就是测量者本身。
 所以进程级数据全部走一个常驻原生引擎，插件只读它落盘的快照。
 
 ---
@@ -116,8 +116,8 @@ dsh plugin --profile web add @linlveo/dsh-perf
 >
 > **退出码**：`0` 环境满足 / `1` 有阻断项（别装，先修）/ `2` 可用但有警告。
 >
-> 最容易被这条挡住的是**宿主版本**：本插件实测只在 `0.2.2-rc.3` 上验过，
-> 声明范围写的是 `>=0.2.0 <0.3.0`，但没测过的版本不保证。诊断脚本会直接告诉你
+> 最容易被这条挡住的是**宿主版本**：本插件的验证范围目前只覆盖 `0.2.2-rc.3`，
+> 声明范围写的是 `>=0.2.0 <0.3.0`，但没测过的版本不保证。诊断脚本会直接给出结论
 > 「宿主 X 不在声明范围 Y 内」——看到这句就先别装。
 
 ### 方式 A：作为 bundle 装（推荐）
@@ -133,13 +133,13 @@ dsh plugin --profile web add <本目录>
 
 > 注意挂载名要写成 **带 scope 的完整包名** `@linlveo/dsh-perf`：
 > 宿主按 manifest 的 `name` 给前端模块编 id，patch 行名、目录名、manifest name
-> 三处不一致时，后端能起、**前端会静默不出现**（2026-11-29 踩过）。
+> 三处不一致时，后端能起、**前端会静默不出现**。
 
 ```powershell
 # 1) 把插件目录链进 profile（目录名必须等于包名）
-New-Item -ItemType Directory -Force "C:\Users\<你>\.dsh\profiles\desktop\node_modules\@linlveo" | Out-Null
+New-Item -ItemType Directory -Force "C:\Users\<用户名>\.dsh\profiles\desktop\node_modules\@linlveo" | Out-Null
 New-Item -ItemType Junction `
-  "C:\Users\<你>\.dsh\profiles\desktop\node_modules\@linlveo\dsh-perf" `
+  "C:\Users\<用户名>\.dsh\profiles\desktop\node_modules\@linlveo\dsh-perf" `
   -Target "E:\dsh-plugins\dsh-perf"
 
 # 2) 在 profile 的 cordis.patch.yml 里追加
@@ -155,13 +155,13 @@ New-Item -ItemType Junction `
 
 > **停用也走这里**：把 `perf-probe` 那一段注掉再重启。
 > **不要用插件管理页去 disable/ban 第三方插件** —— 它会按自己认识的记录重写
-> `cordis.patch.yml`，把你手工加的 `insert` 段全清掉（实测 3785 B → 661 B，六个插件同时掉线）。
+> `cordis.patch.yml`，把手工添加的 `insert` 段全部清除（观察到的实例：3785 B → 661 B，六个插件同时掉线）。
 
 ### 版本适配
 
 | 宿主版本 | 状态 | 依据 |
 |---|---|---|
-| `0.2.2-rc.3` | ✅ **实机验证** | 本机长期运行；84 条离线自检 + 实机端点巡检 |
+| `0.2.2-rc.3` | ✅ **实机验证** | 长期运行验证；84 条离线自检 + 实机端点巡检 |
 | `0.2.2-rc.4` `0.2.2-rc.5` | 🟡 契约审计通过，未实机冒烟 | 官方升级指南 rc.3→rc.4→rc.5 只有两条无关变更（DeepSeek 拒答错误码改名、网页搜索默认提供方）；`session/event` 签名、`dsh.client` 声明、`slots` 机制三处契约逐字未变 |
 | `0.2.3-alpha.*` | ⚪ 未审计 | alpha 线，随时可能变 |
 | `< 0.2.0` 或 `>= 0.3.0` | ❌ 不在声明范围 | `engines.dsh` 不覆盖；诊断脚本会直接报出来 |
@@ -287,7 +287,7 @@ perf_compare labels:["改前","改后"]
 | 「改完有没有快一点」 | `perf_mark` + `perf_series` | 前后差异 |
 | 「这两个方案哪个省」 | `perf_trace` ×2 + `perf_compare` | 硬数字对比 |
 | 「GPU 在干什么」「显存够吗」 | `perf_procs` 的 `hw` | 温度/功耗/利用率/显存 |
-| 「刚才那段为什么慢」 | `perf_turns` → `perf_slow` | 定位到具体轮与步 |
+| 「这一段为什么慢」 | `perf_turns` → `perf_slow` | 定位到具体轮与步 |
 
 **不要用它**：磁盘 IO / 网络吞吐 / 跨天历史（未落盘时）/ CPU 温度（未提权时）。
 
@@ -410,32 +410,28 @@ GPU 显存（PDH）        = 622~638MB vs  HwBridge 报 539MB 口径不同（一
 - ✅ **采集引擎极小**：31 KB 干 185 进程 × 8 维度 + 系统级数据
 - ❌ **整个插件并不小**：99% 的体积来自那个第三方硬件桥，而它提供的是 CPU 温度/功耗/频率这类必须有厂商驱动或内核访问的数据
 
-如果想看到"真正的 31 KB 级插件"，就得砍掉硬件层——那正好说明**体积取决于你封装的库，而不取决于语言**。
+如果想看到"真正的 31 KB 级插件"，就得砍掉硬件层——那正好说明**体积取决于所封装的库，而不取决于语言**。
 
 ---
 
 ## 十一、已知限制
 
-1. **CPU 温度 / 频率 / 功耗需要提权**（Ring0 MSR）。普通权限下 `hw.cpu_temp / cpu_clock / cpu_pwr` 恒为 0。
-   ⚠️ **此时 `hw.sys_pwr` 不含 CPU 部分**——LHM 的 Total Power 只累加它读得到的部件。
-   实测：4 个进程把 CPU 拉满，`sys_pwr` 空闲 62 W、满载 61~62 W，**差值 0 W**。
+1. **CPU 温度 / 频率 / 功耗需要提权**（Ring0 MSR）。普通权限下 `hw.cpu_temp / cpu_clock / cpu_pwr` 恒为 0，
+   且此时 **`hw.sys_pwr` 不含 CPU 部分**——LHM 的 Total Power 只累加它读得到的部件。
+   验证方式：4 个进程把 CPU 拉满 100%，`sys_pwr` 在 61~62 W 之间不变，差值 0 W。
 
-   **做法只有一个：以管理员身份启动 DSH。** 插件 spawn 的 `perfcore.exe` 会继承管理员令牌，
-   `cpu_pwr` 直接有值，底栏 `pwr 62W?` 的问号自动消失。
-   实测（管理员启动后）：`cpu_temp 56°C / cpu_pwr 75.6W / gpu_pwr 17W / sys_pwr 137.6W`。
+   **启用方式：以管理员身份启动 DSH。** 引擎会继承宿主的令牌，`cpu_pwr` 随即有值
+   （参考值：管理员运行下 `cpu_temp 56°C / cpu_pwr 76W / gpu_pwr 17W / sys_pwr 138W`）。
 
-   > **为什么不做「切换引擎」按钮**（2026-11-30 做出来又删掉了）：
-   > 权限在**宿主进程**上，把 `perfcore` 换成 `perfcore-admin` 并不会改变能不能读 MSR ——
-   > 实测宿主提权后普通引擎照样读得到，两个引擎读出来是同一组数。那个按钮除了误导没有别的作用。
-   > 另外本机自动提权（`Start-Process -Verb RunAs` / vbs `ShellExecute` / 直接 spawn 三种）
-   > **全部静默失败**，所以「点一下自动提权」这条路本来就不通。
+   本插件不提供「切换引擎」之类的入口：Ring0 权限属于**启动引擎的宿主进程**，
+   换用 `perfcore-admin.exe` 与普通 `perfcore.exe` 读出的数值相同。以管理员启动宿主是唯一途径。
 
-   API 侧请读 `hw.power.complete`：`false` 就说明 `sys_pwr` 偏小，不能当整机总功耗用。
+   API 侧读取 `hw.power.complete`：`false` 表示 `sys_pwr` 偏小，不可当作整机总功耗。
 
-   > **首次以管理员运行时**，LHM 会在 `engine\` 下释放 WinRing0 驱动（`perfcore.sys`，14 KB）——
-   > 这是它读 MSR 的手段。属于运行时产物：**不在 npm 包里，也不进 git**（`.gitignore` 已挡 `*.sys`）。
-   > 部分杀软会把它报成 HackTool，那是 WinRing0 这个驱动本身的历史包袱（CVE-2020-14979），
-   > 不是本插件在做别的事。不想要它就别以管理员运行。
+   > **运行时产物**：以管理员运行时，LHM 会在 `engine\` 下释放 WinRing0 驱动（`perfcore.sys`，14 KB）
+   > 用于读取 MSR。该文件不在 npm 包内，也不纳入版本控制（`.gitignore` 已排除 `*.sys`）。
+   > 部分安全软件会将 WinRing0 标记为 HackTool（驱动自身的历史问题，CVE-2020-14979）。
+   > 不需要 CPU 温度/功耗时，以普通权限运行即可，此文件不会生成。
 2. **跨会话历史要开 `dir`**：默认只在内存里留 `retainSec`（900 s）的环形缓冲，进程结束即丢。
 3. **磁盘 IO / 网络吞吐不采**：需要驱动或子进程，会把测量污染。
 4. **GPU 利用率 5 s 刷新**：按时间控频的副作用（这是刻意的，避免自耗随采样频率放大）。
@@ -446,7 +442,7 @@ GPU 显存（PDH）        = 622~638MB vs  HwBridge 报 539MB 口径不同（一
 
 ## 十二、更新与升级
 
-**能自动做的事只有一件：告诉你有没有新版。** 装上去这件事在 DSH 里归 `plugin_manager` / `dsh plugin`（转发 pnpm）管，装完要重启 `dsh web`；插件自己不会 spawn 包管理器、不会改自己的目录、不会重启宿主。
+**能自动做的只有一件事：报告是否存在新版。** 装上去这件事在 DSH 里归 `plugin_manager` / `dsh plugin`（转发 pnpm）管，装完要重启 `dsh web`；插件自己不会 spawn 包管理器、不会改自己的目录、不会重启宿主。
 
 ### 12.1 检查通道 = 一个 npm registry GET
 
@@ -457,7 +453,7 @@ GET https://registry.npmjs.org/@linlveo%2Fdsh-perf
     .versions[v].dist.unpackedSize / tarball / fileCount
 ```
 
-无需 token；registry 对任意来源回 `Access-Control-Allow-Origin: *`（本机实测 `200` + `*`），所以**浏览器也能直接打**。
+无需 token；registry 对任意来源回 `Access-Control-Allow-Origin: *`（返回 `Access-Control-Allow-Origin: *`），所以**浏览器也能直接打**。
 
 两条路，一条坏不了：
 
@@ -493,7 +489,7 @@ dsh plugin add @linlveo/dsh-perf@latest
 # 然后重启 dsh web
 
 # ② DSH 插件页「Add plugin」填 @linlveo/dsh-perf@latest
-#    （本机 0.2.x 的 install_bundle 链路缺 pnpm.mjs，会 MODULE_NOT_FOUND，走 ① 更稳）
+#    （0.2.x 的 install_bundle 链路缺 pnpm.mjs，会 MODULE_NOT_FOUND，走 ① 更稳）
 
 # ③ 手动：改 junction 目标 / 解 npm 包覆盖
 dsh plugin add @linlveo/dsh-perf@0.1.3 --profile desktop   # 指定 profile
