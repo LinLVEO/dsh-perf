@@ -24,6 +24,11 @@
     "dsh": ">=0.2.0 <0.3.0"
   },
   "main": "host.js",
+  "scripts": {
+    "check": "node scripts/doc-check.mjs",
+    "test": "node scripts/selftest.mjs",
+    "prepublishOnly": "node scripts/doc-check.mjs"
+  },
   "exports": {
     ".": "./host.js",
     "./host.js": "./host.js",
