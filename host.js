@@ -35,7 +35,7 @@ import { describeError, writeReport, mark as diagMark } from './lib/diagnose.js'
 // 端点防护（loopback + 副作用端点同源）与引擎健康判定都抽在 lib 里，
 // 好让 selftest 直接跑判定，而不是只查源码里有没有这一行（那正是假绿门禁的来源）。
 import { WRITE_ENDPOINTS, guardRequest } from './lib/http-guard.js'
-import { createEngineHealth, pidsToSettle, stepEngineHealth, ENGINE_RESTART_AFTER_MS } from './lib/engine-health.js'
+import { createEngineHealth, pidsToSettle, stepEngineHealth, applySpawnPolicy, ENGINE_RESTART_AFTER_MS } from './lib/engine-health.js'
 // WinRing0 内核服务的清理（P0-4）：进程退出时自己停服务 + 删服务项
 import { cleanupWinRing0, describeCleanup } from './lib/winring0.js'
 
@@ -1295,16 +1295,23 @@ function ensureGpuCounterPath() {
   }
 }
 
-/** 保证有一个引擎在写快照；返回 reused / spawned / backoff / failed:xxx。**永不 throw。** */
-  function ensureEngine() {
-    // 退避：连续失败后按 3s / 12s / 27s… 递增，最长 60s 一次
+/**
+ * 保证有一个引擎在写快照；返回 reused / spawned / backoff / failed:xxx。**永不 throw。**
+ * @param {boolean} [force] true = 跳过"快照还新 / 实例还活着"这两条复用判定，直接拉新实例。
+ *   资源回收路径必须 force：那时快照往往刚写过（age < 3s）、被杀掉的 child 也已置空，
+ *   不 force 只会拿到 `reused` —— 引擎被杀掉却没有新的起来，下一 tick 又判回收，形成连环杀。
+ */
+  function ensureEngine(force) {
+    // 退避：连续失败后按 3s / 12s / 27s… 递增，最长 60s 一次（force 也不跳退避，否则失败风暴）
     const now = Date.now()
     if (engineFailCount > 0 && now - engineFailAt < Math.min(60000, 3000 * engineFailCount * engineFailCount)) {
       return 'backoff'
     }
-    const age = engineAgeMs()
-    if (age >= 0 && age <= 3000) return 'reused'
-    if (residentEngine !== null && residentEngine.exitCode === null) return 'reused'
+    if (force !== true) {
+      const age = engineAgeMs()
+      if (age >= 0 && age <= 3000) return 'reused'
+      if (residentEngine !== null && residentEngine.exitCode === null) return 'reused'
+    }
     try {
       fs.mkdirSync(ENGINE_DIR, { recursive: true })
       fs.mkdirSync(TMP_DIR, { recursive: true })
@@ -1442,11 +1449,16 @@ function ensureGpuCounterPath() {
         try { residentEngine.kill() } catch (error) { /* 忽略：杀不掉就走 spawn 失败路径 */ }
         residentEngine = null
       }
-      const r = ensureEngine()
+      // 策略与副作用的唯一接线点：applySpawnPolicy 内部决定 force / 清缓存 / 计数，三件事都可离线断言
+      const applied = applySpawnPolicy(step.action, {
+        resetSelfCache: () => { engineSelfCache = { at: 0, value: null } },
+        spawn: (force) => ensureEngine(force),
+        countRecycle: () => { engineHealth.recycleCount += 1 },
+      })
+      const r = applied.result
       // 只有真起来才算 restarts；reused/backoff 是"没动手"，失败才是失败 —— 三类别混在一起
       if (r === 'spawned') {
         engineHealth.restarts += 1
-        if (isRecycle) engineHealth.recycleCount += 1
       } else if (r === 'reused') engineHealth.reusedSkips += 1
       else if (r === 'backoff') engineHealth.backoffSkips += 1
       else engineHealth.spawnFailures += 1
@@ -1477,8 +1489,24 @@ function ensureGpuCounterPath() {
       ring0Cleanup.result = { error: String(error && error.message ? error.message : error) }
     }
   }
-  // 兜底：DSH 退出时 effect disposer 不一定跑，退出钩子只做同步调用
-  process.on('exit', () => { try { cleanupWinRing0Once('宿主退出') } catch (error) { /* 退出钩子不抛 */ } })
+  /**
+   * 兜底退出钩子：DSH 退出时 effect disposer 不一定跑。
+   *
+   * ⚠️ 必须做成"全局只挂一次"：插件热重载会重复执行本文件，每次都 `process.on('exit')`
+   * 会累积监听器（超过 10 个 Node 就报警告），重载几次后退出时还会重复跑 sc。
+   * 所以钩子只挂一次，具体实现挂在 globalThis 上，永远指向最新那份实例。
+   */
+  const EXIT_HOOK_FLAG = Symbol.for('dsh-perf.ring0.exitHook')
+  const EXIT_CLEANUP_KEY = Symbol.for('dsh-perf.ring0.cleanup')
+  globalThis[EXIT_CLEANUP_KEY] = () => cleanupWinRing0Once('宿主退出')
+  if (globalThis[EXIT_HOOK_FLAG] !== true) {
+    globalThis[EXIT_HOOK_FLAG] = true
+    process.on('exit', () => {
+      const fn = globalThis[EXIT_CLEANUP_KEY]
+      if (typeof fn !== 'function') return
+      try { fn() } catch (error) { /* 退出钩子不抛 */ }
+    })
+  }
 
   // 插件加载 1.5 秒后起引擎（避开 DSH 自己的启动高峰）
   ctx.effect(() => {

@@ -24,7 +24,7 @@ import { describeError, writeReport, mark } from '../lib/diagnose.js'
 // 端点防护是真代码，直接跑正例/负例（字符串断言抓不到"把 cross-site 判反了"这种错）
 import { WRITE_ENDPOINTS as GUARD_WRITE, COSTLY_ENDPOINTS, guardRequest, writeGuardReason, remoteIsLoopback } from '../lib/http-guard.js'
 // 引擎健康判定同样是纯函数，真跑状态迁移而不是查字符串
-import { createEngineHealth, pidsToSettle, stepEngineHealth } from '../lib/engine-health.js'
+import { createEngineHealth, pidsToSettle, stepEngineHealth, spawnPolicy, applySpawnPolicy } from '../lib/engine-health.js'
 // WinRing0 服务清理：注入假 runner，跑状态机（真去动系统服务的调用只在宿主退出时发生）
 import { cleanupWinRing0, describeCleanup } from '../lib/winring0.js'
 
@@ -96,6 +96,10 @@ check('empty match returns nothing', pickTargets(list, '   ').length === 0)
 check('no match returns nothing', pickTargets(list, 'zzz').length === 0)
 
 console.log('== live snapshot contract (engine -> matcher -> stats) ==')
+// 这一段的条件是"本机此刻有没有引擎快照"，在干净克隆 / CI 上必然跳过。
+// 所以它的条数单独计：README 只声明**固定条数**（与快照无关那部分），
+// doc-check 也只看 `fixed:` 那一行 —— 否则「作者机 149、干净目录 142」会让 prepublishOnly 在 CI 上挂掉。
+const beforeLive = { pass, fail }
 const snapFile = path.join(ROOT, 'tmp', 'process-snapshot.json')
 if (!fs.existsSync(snapFile)) {
   console.log('  SKIP  no live snapshot at ' + snapFile + ' (engine not running)')
@@ -129,6 +133,11 @@ if (!fs.existsSync(snapFile)) {
     }
   }
 }
+
+const livePass = pass - beforeLive.pass
+const liveFail = fail - beforeLive.fail
+console.log('live: ' + livePass + ' passed' + (liveFail > 0 ? ', ' + liveFail + ' failed' : '')
+  + (fs.existsSync(snapFile) ? '' : ' (skipped: no engine snapshot)'))
 
 console.log('== version comparison (update channel) ==')
 check('0.1.2 > 0.1.1', cmpVersion('0.1.2', '0.1.1') === 1)
@@ -293,6 +302,36 @@ const recHd = stepEngineHealth(healthy, { ageMs: 100, now: 60000, uptimeMs: 6000
 check('watchdog: 引擎句柄越线 → 回收', recHd.action === 'recycle' && recHd.reason.indexOf('handles=') >= 0)
 check('watchdog: 不是自己起的引擎不回收',
   stepEngineHealth(healthy, { ageMs: 100, now: 60000, uptimeMs: 60000, residentOwned: false, engineWsMb: 700, engineHandles: 9000 }).action === 'none')
+check('spawnPolicy: recycle 必须 force + 清指标缓存', spawnPolicy('recycle').force === true && spawnPolicy('recycle').resetSelfCache === true)
+check('spawnPolicy: restart 不 force（保留复用判定）', spawnPolicy('restart').force === false && spawnPolicy('restart').resetSelfCache === false)
+
+// 接线层：applySpawnPolicy 真的把 force / 清缓存 / 计数三件事做到位（上一轮验收指出这三行无断言）
+const mkDeps = () => {
+  const seen = { force: null, reset: 0, recycled: [] }
+  return {
+    seen,
+    deps: {
+      resetSelfCache: () => { seen.reset += 1 },
+      spawn: (force) => { seen.force = force; return 'spawned' },
+      countRecycle: (r) => { seen.recycled.push(r) },
+    },
+  }
+}
+const recDeps = mkDeps()
+const recApplied = applySpawnPolicy('recycle', recDeps.deps)
+check('applySpawnPolicy(recycle): spawn 收到 force=true', recDeps.seen.force === true)
+check('applySpawnPolicy(recycle): 清指标缓存被调用', recDeps.seen.reset === 1)
+check('applySpawnPolicy(recycle): 计数被调用一次', recDeps.seen.recycled.length === 1 && recApplied.recycled === true)
+const rstDeps = mkDeps()
+applySpawnPolicy('restart', rstDeps.deps)
+check('applySpawnPolicy(restart): 不 force、不清缓存、不计数',
+  rstDeps.seen.force === false && rstDeps.seen.reset === 0 && rstDeps.seen.recycled.length === 0)
+const failDeps = mkDeps()
+failDeps.deps.spawn = (force) => { failDeps.seen.force = force; return 'failed:引擎不存在' }
+const failApplied = applySpawnPolicy('recycle', failDeps.deps)
+check('applySpawnPolicy: spawn 失败也算一次回收', failApplied.recycled === true && failDeps.seen.recycled[0] === 'failed:引擎不存在')
+// 接线存在性（弱断言：只能证明 host.js 走的是这个入口，证明不了参数；参数由上面 5 条行为断言覆盖）
+check('host.js routes watchdog through applySpawnPolicy', hostSrc.indexOf('applySpawnPolicy(step.action') >= 0 && hostSrc.indexOf('ensureEngine(policy.force)') < 0)
 check('watchdog: 资源正常不回收',
   stepEngineHealth(healthy, { ageMs: 100, now: 60000, uptimeMs: 60000, residentOwned: true, engineWsMb: 50, engineHandles: 100 }).action === 'none')
 
@@ -314,9 +353,19 @@ const rFail = cleanupWinRing0({
   services: ['R0perfcore'],
   run: fakeRun({ 'query:R0perfcore': { status: 0, out: '' }, 'stop:R0perfcore': { status: 5, out: 'access denied' }, 'delete:R0perfcore': { status: 5, out: 'access denied' } }),
 })
-check('delete failure is reported instead of thrown', rFail.failed.length === 1 && rFail.failed[0].step === 'delete')
+check('delete failure is reported instead of thrown', rFail.failed.length === 1 && rFail.failed[0].step === 'delete' && rFail.failed[0].deleteStatus === 5)
+check('failed entry keeps stop and delete output apart', rFail.failed[0].stopOut !== undefined && rFail.failed[0].deleteOut !== undefined)
+const rStopped = cleanupWinRing0({
+  platform: 'win32',
+  services: ['R0perfcore'],
+  run: fakeRun({ 'query:R0perfcore': { status: 0, out: '' }, 'stop:R0perfcore': { status: 1062, out: 'not started' }, 'delete:R0perfcore': { status: 0, out: '' } }),
+})
+check('already-stopped service is recorded and still deleted', rStopped.alreadyStopped.length === 1 && rStopped.deleted.length === 1)
 check('describeCleanup reports deletion', describeCleanup(rOk).indexOf('已删除服务') >= 0)
 check('describeCleanup stays quiet when nothing was left behind', describeCleanup(rMissing) === '无残留服务')
+// 热重载安全：退出钩子只能挂一次，否则每次重载都多一个 process.on('exit') 监听器
+check('exit hook is registered once per process (reload-safe)',
+  hostSrc.indexOf('EXIT_HOOK_FLAG') >= 0 && hostSrc.indexOf('globalThis[EXIT_CLEANUP_KEY]') >= 0)
 
 console.log('== diagnostics contract (人看的 / 机器看的) ==')
 // 机器看的：/perf/diag 的 JSON 必须带这些字段
@@ -421,5 +470,7 @@ try { fs.rmSync(LOCAL_CSV_FOR_BUDGET, { force: true }) } catch (error) { /* 忽�
 
 console.log('')
 console.log('result: ' + pass + ' passed, ' + fail + ' failed')
+// fixed = 与"本机有没有引擎快照"无关的那部分；CI / 干净克隆上的门禁只认这一行
+console.log('fixed: ' + (pass - livePass) + ' passed, ' + (fail - liveFail) + ' failed')
 process.exit(fail === 0 ? 0 : 1)
 

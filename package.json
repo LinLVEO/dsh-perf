@@ -20,14 +20,25 @@
     "性能"
   ],
   "license": "MIT",
+  "author": "LinLVEO",
+  "homepage": "https://github.com/LinLVEO/dsh-perf",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/LinLVEO/dsh-perf.git"
+  },
+  "bugs": {
+    "url": "https://github.com/LinLVEO/dsh-perf/issues"
+  },
   "engines": {
-    "dsh": ">=0.2.0 <0.3.0"
+    "dsh": ">=0.2.0 <0.3.0",
+    "node": ">=20"
   },
   "main": "host.js",
   "scripts": {
     "check": "node scripts/doc-check.mjs",
     "test": "node scripts/selftest.mjs",
-    "prepublishOnly": "node scripts/doc-check.mjs"
+    "gate": "node --check host.js && node --check client.js && node scripts/selftest.mjs && node scripts/guard-live.mjs && node scripts/doc-check.mjs",
+    "prepublishOnly": "npm run gate"
   },
   "exports": {
     ".": "./host.js",

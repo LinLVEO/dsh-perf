@@ -136,6 +136,13 @@ Three things now happen around the sampling engine, all decided in `lib/engine-h
    when this session actually started the engine, so it never touches someone else's service with the
    same name. The result lands in `ring0Cleanup` in `/perf/diag`.
 
+   Deleting a kernel service needs administrator rights: on a non-elevated host `sc stop` / `sc delete`
+   fail with access denied (exit code 5), nothing is removed, and `ring0Cleanup.result.failed` shows
+   both outputs separately (`stopOut` / `deleteOut`). A service that was already stopped answers 1062
+   and is still deleted — it is recorded under `alreadyStopped` rather than silently ignored.
+   Killing the host from Task Manager bypasses `process.on('exit')`, so a hard kill can still leave the
+   service behind; the manual `sc.exe delete` fallback in the README covers that case.
+
 ## Scenario workflow
 
 1. `perf_trace { match: "python", label: "A-8bit", durationSec: 30 }` while variant A runs.

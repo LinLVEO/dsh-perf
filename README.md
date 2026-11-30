@@ -160,7 +160,7 @@ New-Item -ItemType Junction `
 
 | 宿主版本 | 状态 | 依据 |
 |---|---|---|
-| `0.2.2-rc.3` | ✅ **实机验证** | 长期运行验证；148 条离线自检 + 实机端点巡检 |
+| `0.2.2-rc.3` | ✅ **实机验证** | 长期运行验证；152 条断言（引擎在跑时另有 7 条活体快照断言）+ 实机端点巡检 |
 | `0.2.2-rc.4` `0.2.2-rc.5` | 🟡 契约审计通过，未实机冒烟 | 官方升级指南 rc.3→rc.4→rc.5 只有两条无关变更（DeepSeek 拒答错误码改名、网页搜索默认提供方）；`session/event` 签名、`dsh.client` 声明、`slots` 机制三处契约逐字未变 |
 | `0.2.3-alpha.*` | ⚪ 未审计 | alpha 线，随时可能变 |
 | `< 0.2.0` 或 `>= 0.3.0` | ❌ 不在声明范围 | `engines.dsh` 不覆盖；诊断脚本会直接报出来 |
@@ -487,7 +487,7 @@ GPU 显存（PDH）        = 622~638MB vs  HwBridge 报 539MB 口径不同（一
 9. **WinRing0 内核服务在退出时自动清理**（`0.2.3` 起）：以管理员身份运行时 LHM 会释放
    `perfcore.sys` 并注册内核服务 `R0perfcore`；进程退出不再自动卸载，注册表里会留一个僵尸服务项。
    现在插件在卸载 / 宿主退出时执行 `sc stop` + `sc delete`，结果记在 `/perf/diag` 的 `ring0Cleanup`。
-   只在本次会话确实启动过引擎时才清（不会去动别人的同名服务）。手动兜底照旧：
+   只在本次会话确实启动过引擎时才清（不会去动别人的同名服务）。**删服务需要管理员权限**：非管理员启动的宿主上这一步会静默失败（`/perf/diag` 的 `ring0Cleanup.result.failed` 里能看到 `access denied`），此时按下面的命令手动删即可。手动兜底：
 
    ```powershell
    sc.exe query R0perfcore
@@ -592,7 +592,7 @@ dsh-perf/
   engine/
     perfcore.exe            采集引擎（FLINT_CHAN 写的，31 KB，零运行时）
     HwBridge.dll            硬件桥（LHM 编成的原生 DLL，必须与 exe 同目录）
-  scripts/selftest.mjs      离线自检（148 条断言，退出码 0/1）
+  scripts/selftest.mjs      离线自检（152 条断言，退出码 0/1；引擎在跑时另有 7 条活体断言）
   scripts/check-update.mjs  手动跑一次更新检查（复用 host.js 的同一份 checkUpdate）
   scripts/live-test.mjs     对着运行中的宿主逐项打端点
   scripts/guard-live.mjs    端点防护的真链路验证（桩 ctx 起端口，打跨站/同源两类请求）
@@ -624,7 +624,7 @@ copy perfcore.exe <插件目录>\engine\
 # · host.js        → 必须重启 dsh web（Host 模块已加载进内存，热重载不重新 import）
 
 # 自检（离线，测纯函数 + 快照契约，不碰网络）
-node scripts\selftest.mjs           # 148 passed 才算过；退出码 1 = 有失败
+node scripts\selftest.mjs           # 152 passed（看 fixed 那一行）才算过；退出码 1 = 有失败
 
 # 联调（在线，逐项打端点，顺带跑一次忙等 vs 睡眠的对照）
 node scripts\live-test.mjs          # 打印 result: N passed / M warnings；退出码 1 = 有失败

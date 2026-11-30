@@ -77,14 +77,14 @@ try {
     timeout: 120000,
     stdio: ['ignore', 'pipe', 'pipe'],
   })
-  const m = /result: (\d+) passed, (\d+) failed/.exec(out)
+  const m = /fixed: (\d+) passed, (\d+) failed/.exec(out)
   if (m !== null) {
     assertCount = Number(m[1])
     selftestFailed = Number(m[2])
   }
 } catch (error) {
   const text = String((error && error.stdout) || '') + String((error && error.stderr) || '')
-  const m = /result: (\d+) passed, (\d+) failed/.exec(text)
+  const m = /fixed: (\d+) passed, (\d+) failed/.exec(text)
   if (m !== null) {
     assertCount = Number(m[1])
     selftestFailed = Number(m[2])
