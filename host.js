@@ -2506,7 +2506,7 @@ function ensureGpuCounterPath() {
         else json(200, result.ok ? result.value : { error: result.error })
       },
     }), 'perf: /perf rpc route')
-    console.log('[perf] 数据通道已注册：GET|POST /perf/<snapshot|series|turns|slow|procs|trace|compare|logs|alerts|update|diag>；前端页 /perf/panel（自托管）')
+    console.log('[perf] 数据通道已注册：GET|POST /perf/<snapshot|series|turns|slow|procs|trace|compare|logs|alerts|leaks|update|diag>；前端页 /perf/panel（自托管）')
   })
 
   // ---------- 6. Agent 工具（结构化 + 中文摘要）----------
