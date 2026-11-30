@@ -1,6 +1,6 @@
 {
   "name": "@linlveo/dsh-perf",
-  "version": "0.2.4",
+  "version": "0.2.5",
   "type": "module",
   "publishConfig": {
     "access": "public"
@@ -62,6 +62,7 @@
     "locale/zh.json",
     "docs/DETAIL.md",
     "docs/DESIGN-v2.md",
+    "docs/DEMO.md",
     "icon.svg",
     "README.md",
     "lib/trace-rows.js",
@@ -70,6 +71,7 @@
     "lib/engine-health.js",
     "lib/winring0.js",
     "lib/leakdetect.js",
+    "lib/handles.js",
     "scripts/selftest.mjs",
     "scripts/check-update.mjs",
     "scripts/demo-load.mjs",

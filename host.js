@@ -40,6 +40,8 @@ import { createEngineHealth, pidsToSettle, stepEngineHealth, applySpawnPolicy, E
 import { cleanupWinRing0, describeCleanup } from './lib/winring0.js'
 // 泄漏判定（斜率 + R²），纯函数，离线可测
 import { judgeLeak, LEAK_DEFAULTS } from './lib/leakdetect.js'
+// 句柄按类型对比与判读（Node/libuv 活动资源：Timeout / TCP / FSReqCallback …）
+import { judgeHandles, diffByType, hintOf } from './lib/handles.js'
 
 export const name = 'perf-probe'
 
@@ -825,8 +827,8 @@ function applyInner(ctx, rawConfig) {
       ring0Cleanup: { attempted: ring0Cleanup.attempted, result: ring0Cleanup.result },
       entrypoints: {
         panel: '/perf/panel',
-        tools: ['perf_snapshot', 'perf_series', 'perf_slow', 'perf_turns', 'perf_procs', 'perf_trace', 'perf_compare', 'perf_mark', 'perf_reset', 'perf_logs', 'perf_alerts', 'perf_leaks'],
-        http: ['/perf/snapshot', '/perf/procs', '/perf/series', '/perf/turns', '/perf/slow', '/perf/logs', '/perf/alerts', '/perf/leaks', '/perf/update', '/perf/diag'],
+        tools: ['perf_snapshot', 'perf_series', 'perf_slow', 'perf_turns', 'perf_procs', 'perf_trace', 'perf_compare', 'perf_mark', 'perf_reset', 'perf_logs', 'perf_alerts', 'perf_leaks', 'perf_handles'],
+        http: ['/perf/snapshot', '/perf/procs', '/perf/series', '/perf/turns', '/perf/slow', '/perf/logs', '/perf/alerts', '/perf/leaks', '/perf/handles', '/perf/update', '/perf/diag'],
       },
     }
   }
@@ -2238,12 +2240,48 @@ function ensureGpuCounterPath() {
       power: powerStatus(),
       tickErrors,
       sinkError: sink.error,
+      /** 当前句柄按类型（libuv 活动资源）；判读见 lib/handles.js 的对照表 */
+      handlesByType: (agg.series.length > 0 && agg.series[agg.series.length - 1].handlesByType) || {},
       ...snap,
     }
   }
 
-  function series(args) {
+  /**
+   * 句柄按类型报告：给「句柄在涨，涨的是哪一类」一个直接答案。
+   *
+   * 数据是 process.getActiveResourcesInfo()（libuv 活动资源），不是 Windows 内核对象 ——
+   * 两者别混：这里涨说明**代码里有东西没关**（定时器 / socket / 文件请求 / 子进程），
+   * 而 perfcore 那种 Mutant 泄漏属于内核对象层，外部进程要用 scripts/handle-probe.ps1 枚举。
+   */
+  function handlesReport(args) {
     const a = args || {}
+    const windowSec = a.windowSec > 0 ? a.windowSec : 60
+    const pts = agg.series
+    if (pts.length === 0) {
+      return { ok: true, verdict: 'insufficient', windowSec: 0, totalBefore: 0, totalAfter: 0, totalDelta: 0, rising: [], suspect: null, rows: [], note: '还没有采样点' }
+    }
+    const latest = pts[pts.length - 1]
+    const cutoff = latest.ts - windowSec * 1000
+    let base = pts[0]
+    for (let i = pts.length - 1; i >= 0; i -= 1) {
+      if (pts[i].ts <= cutoff) { base = pts[i]; break }
+    }
+    const v = judgeHandles(base.handlesByType, latest.handlesByType, {
+      minDelta: a.minDelta > 0 ? a.minDelta : undefined,
+      minShare: a.minShare > 0 ? a.minShare : undefined,
+    })
+    return {
+      ok: true,
+      windowSec: Math.max(0, Math.round((latest.ts - base.ts) / 1000)),
+      handlesNow: Number(latest.handles) || v.totalAfter,
+      ...v,
+      note: v.suspect !== null
+        ? '最可疑：' + v.suspect.type + ' 涨了 ' + v.suspect.delta + ' 个 —— ' + v.suspect.hint
+        : '窗口内没有单类显著上涨（总数 ' + v.totalDelta + '）',
+    }
+  }
+
+  function series(args) {    const a = args || {}
     const metric = typeof a.metric === 'string' ? a.metric : 'elP99'
     const windowSec = a.windowSec > 0 ? a.windowSec : 300
     const stepSec = a.stepSec > 0 ? a.stepSec : Math.max(1, Math.round(windowSec / 60))
@@ -2379,6 +2417,7 @@ function ensureGpuCounterPath() {
         case 'alerts': return { ok: true, value: { ok: true, count: alerts.length, list: alerts.slice(-((args || {}).limit || 50)) } }
         case 'procs': return { ok: true, value: await procsSnapshot(args) }
         case 'leaks': return { ok: true, value: leaksReport(args) }
+        case 'handles': return { ok: true, value: handlesReport(args) }
         case 'trace': return { ok: true, value: await traceProcess(args) }
         case 'compare': return { ok: true, value: await compareTraces(args) }
         case 'diag': {
@@ -2506,7 +2545,7 @@ function ensureGpuCounterPath() {
         else json(200, result.ok ? result.value : { error: result.error })
       },
     }), 'perf: /perf rpc route')
-    console.log('[perf] 数据通道已注册：GET|POST /perf/<snapshot|series|turns|slow|procs|trace|compare|logs|alerts|leaks|update|diag>；前端页 /perf/panel（自托管）')
+    console.log('[perf] 数据通道已注册：GET|POST /perf/<snapshot|series|turns|slow|procs|trace|compare|logs|alerts|leaks|handles|update|diag>；前端页 /perf/panel（自托管）')
   })
 
   // ---------- 6. Agent 工具（结构化 + 中文摘要）----------
@@ -2867,6 +2906,39 @@ function ensureGpuCounterPath() {
           for (const r of v.reasons) lines.push('- ' + r)
           if (v.verdict === 'leaking') {
             lines.push('下一步：用 perf_series 看 R 曲线找拐点；进程级还要看 perf_procs 的 ws/h 变化；句柄类泄漏可用 scripts/handle-probe.ps1 按类型分（File/Mutant/Event…）。')
+          }
+          return { value: v, content: [{ type: 'text', text: lines.join('\n') }] }
+        },
+      },
+      {
+        name: 'perf_handles',
+        description: '【何时用】`perf_leaks` 判出句柄在涨之后，用它回答「涨的是哪一类」——只有类型才能指向具体没关的东西。按 Node/libuv 活动资源类型给窗口内差值与占比：Timeout 涨 = 有 setTimeout/setInterval 没 clear；ProcessWrap 涨 = spawn 出来的子进程没退出（最容易被漏掉的一种）；TCPWrap/TCPSocketWrap/TCPServerWrap 涨 = 连接或监听没 destroy/close；FSReqCallback/FileHandle 涨 = 文件句柄没关；Immediate/TickObject 持续堆积 = 微任务在打转；MessagePort 涨 = worker 或子进程通信端口没关。⚠️ 口径：它统计的是**本进程 Node 侧**的活动资源，不是 Windows 内核对象（Mutant/File 那一层属于外部进程，要用 scripts/handle-probe.ps1 枚举 NtQuerySystemInformation 才能切开）。所以「Node 侧没涨但内核句柄在涨」本身就是一条有价值的结论：说明泄漏在 C++ 扩展/原生库，不在 JS。',
+        parameters: {
+          type: 'object',
+          properties: {
+            windowSec: { type: 'number', description: '对比窗口秒数（默认 60；至少要有两个采样点）' },
+            minDelta: { type: 'number', description: '单类涨多少个才算可疑（默认 5）' },
+            minShare: { type: 'number', description: '该类型占本窗口总增量的比例阈值（默认 0.3）' },
+          },
+          required: [],
+        },
+        execute(args) {
+          const v = handlesReport(args)
+          const lines = []
+          lines.push('句柄按类型（窗口 ' + v.windowSec + 's，总数 ' + v.totalBefore + ' → ' + v.totalAfter + '，Δ' + v.totalDelta + '）')
+          const rows = (v.rows || []).filter((r) => r.after > 0).slice(0, 8)
+          if (rows.length === 0) {
+            lines.push('还没有采样点（插件刚启动，或窗口内没有数据）')
+          } else {
+            for (const r of rows) {
+              lines.push('- ' + r.type + '：' + r.before + ' → ' + r.after + '（' + (r.delta >= 0 ? '+' : '') + r.delta + '）'
+                + (r.hint ? ' · ' + r.hint : ''))
+            }
+            lines.push('')
+            lines.push(v.note)
+            if (v.suspect === null && v.totalDelta > 0) {
+              lines.push('没有任何单类占到增量的 ' + Math.round((0.3) * 100) + '% 以上 —— 通常是缓存/连接池在正常增长，不是泄漏')
+            }
           }
           return { value: v, content: [{ type: 'text', text: lines.join('\n') }] }
         },

@@ -28,6 +28,7 @@ import { createEngineHealth, pidsToSettle, stepEngineHealth, spawnPolicy, applyS
 // WinRing0 服务清理：注入假 runner，跑状态机（真去动系统服务的调用只在宿主退出时发生）
 import { cleanupWinRing0, describeCleanup } from '../lib/winring0.js'
 import { fitLine, judgeLeak, LEAK_DEFAULTS } from '../lib/leakdetect.js'
+import { diffByType, judgeHandles, hintOf } from '../lib/handles.js'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.resolve(HERE, '..')
@@ -254,7 +255,7 @@ const handleStart = hostSrc.indexOf('const handle = async (endpoint, args) => {'
 const handleEnd = hostSrc.indexOf("code: 'BAD_ENDPOINT'")
 const handleSrc = handleStart >= 0 && handleEnd > handleStart ? hostSrc.slice(handleStart, handleEnd) : ''
 const cases = [...handleSrc.matchAll(/case\s+['"]([\w-]+)['"]\s*:/g)].map((m) => m[1])
-const READ_ONLY_ENDPOINTS = new Set(['snapshot', 'series', 'turns', 'slow', 'marks', 'logs', 'alerts', 'self', 'debug', 'leaks'])
+const READ_ONLY_ENDPOINTS = new Set(['snapshot', 'series', 'turns', 'slow', 'marks', 'logs', 'alerts', 'self', 'debug', 'leaks', 'handles'])
 const unclassified = cases.filter((c) => !GUARD_WRITE.has(c) && !READ_ONLY_ENDPOINTS.has(c))
 // if/三目里带出来的端点字面量也算：if (endpoint === 'evil') 这种绕过不能被漏掉
 const inlineEndpoints = [...handleSrc.matchAll(/endpoint\s*===\s*['"]([\w-]+)['"]/g)].map((m) => m[1])
@@ -403,6 +404,23 @@ check('judgeLeak: 阈值可覆盖（把句柄阈值调高就不算泄漏）',
   judgeLeak(handlesOnly, { handlesPerMin: 999 }).verdict !== 'leaking')
 check('LEAK_DEFAULTS 提供默认阈值', LEAK_DEFAULTS.minPoints === 6 && LEAK_DEFAULTS.minSpanSec === 120 && LEAK_DEFAULTS.minR2 === 0.8)
 
+console.log('== handle types (libuv resources) ==')
+const hBefore = { Timeout: 10, TCPWrap: 2, FSReqCallback: 1 }
+const hAfter = { Timeout: 22, TCPWrap: 2, ProcessWrap: 3 }
+const hDiff = diffByType(hBefore, hAfter)
+check('diffByType: 覆盖新增类型', hDiff.some((r) => r.type === 'ProcessWrap' && r.before === 0 && r.after === 3))
+check('diffByType: 覆盖消失类型', hDiff.some((r) => r.type === 'FSReqCallback' && r.delta === -1))
+check('diffByType: 按 delta 降序', hDiff[0].type === 'Timeout' && hDiff[0].delta === 12, hDiff[0].type + ' ' + hDiff[0].delta)
+check('diffByType: 带人话含义', hDiff[0].hint.indexOf('定时器') >= 0, hDiff[0].hint)
+const hJudge = judgeHandles(hBefore, hAfter)
+check('judgeHandles: 总增量 = 14（13 → 27）', hJudge.totalDelta === 14, String(hJudge.totalDelta))
+check('judgeHandles: 单类占比最高者被判可疑（Timeout 12/14）', hJudge.suspect !== null && hJudge.suspect.type === 'Timeout', JSON.stringify(hJudge.suspect))
+check('judgeHandles: 阈值可覆盖', judgeHandles(hBefore, hAfter, { minDelta: 100 }).suspect === null)
+const flat = judgeHandles({ Timeout: 5 }, { Timeout: 5 })
+check('judgeHandles: 无变化判 flat', flat.verdict === 'flat' && flat.suspect === null)
+const drop = judgeHandles({ Timeout: 9 }, { Timeout: 4 })
+check('judgeHandles: 下降判 falling', drop.verdict === 'falling' && drop.totalDelta === -5)
+check('hintOf: 未知类型返回空串（不编造）', hintOf('NoSuchType') === '')
 console.log('== diagnostics contract (人看的 / 机器看的) ==')
 // 机器看的：/perf/diag 的 JSON 必须带这些字段
 check('host.js has diagReport()', hostSrc.indexOf('function diagReport(') >= 0)
