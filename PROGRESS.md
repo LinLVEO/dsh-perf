@@ -50,7 +50,7 @@ node scripts/doc-check.mjs     全部通过（新增门禁：README 的副作用
 
 ### 还欠什么
 
-1. 宿主已加载 0.2.2 中间态（`/perf/diag` 有 `security` / `engineWatchdog`，但没有 `ring0Cleanup` 与 `recycleCount`）；0.2.3 的新增需要再重启一次才能实机确认。
+1. 0.2.3 已实机验证（2026-12-01 01:53，宿主重启后）：`security` / `engineWatchdog.recycleCount` / `ring0Cleanup` 三段都在，跨站与 same-site 与伪造 Host 全 403、脚本与同源 200。**只剩退出时的 WinRing0 清理未验证**（下次重启后 `sc query R0perfcore` 应为 1060）。
 2. P0-1 / P0-2 引擎泄漏、P0-4 驱动服务卸载（要动 FLC 源码与系统服务，需拍板）。
 3. 同机任意进程仍可直接调全部端点 —— 这是设计边界，不是漏洞；真要隔离得多用户 token。
 4. `tmp\_packcheck\` 与 `dist\*.tgz` 是上一轮的陈旧产物（里面还没有 `http-guard.js`），清不清由人定。
