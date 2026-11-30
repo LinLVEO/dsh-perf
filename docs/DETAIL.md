@@ -143,11 +143,20 @@ Three things now happen around the sampling engine, all decided in `lib/engine-h
 1. **Auto-log settlement is independent of engine freshness.** `pidsToSettle()` decides which recorded
    segments are due; a stale or missing snapshot no longer skips settlement (that bug lost the very
    data worth keeping at the moment the engine died).
-2. **Resource recycling.** Measured drift: RSS 27.7 MB → 375.7 MB and handles 253 → 28,848 over
-   4.7 hours, root cause inside `HwBridge.dll` (LibreHardwareMonitor) and the PresentMon channel.
-   When the engine's own RSS reaches 600 MB or its handle count reaches 8000, the watchdog kills and
-   respawns it; `engineWatchdog.recycleCount` counts it and `stale` is true for the 1–3 s gap.
-   This is mitigation, not a fix — the leak lives in third-party code.
+2. **Two separate drifts, one fixed.** The 4.7-hour run showed handles 253 → 28,848 and RSS
+   27.7 MB → 375.7 MB. They turned out to be **different problems**, not one:
+
+   - **Handles — fixed in 0.2.4.** `gpu_init()` ran on every loop iteration; the discrete-GPU memory
+     counter fails to initialise on this machine, and the failure path returned without calling
+     `PdhCloseQuery`. Each round therefore leaked one PDH query plus its kernel objects (observed as
+     `Mutant` growing in lockstep with an unnamed type, 1.7/s). Fix: a `g_gputried` guard plus
+     `PdhCloseQuery` on the failure path. Measured 0.05 handles/s afterwards.
+   - **RSS — still open.** No allocation site identified yet. Do not treat it as a side effect of the
+     handle bug; it was never explained by it.
+
+   `0.2.3` added **resource recycling** as a backstop: when the engine's own RSS reaches 600 MB or its
+   handle count reaches 8000, the watchdog kills and respawns it (`engineWatchdog.recycleCount`,
+   `stale` for the 1–3 s gap). Judge trends with `perf_leaks`, never with a single reading.
 3. **WinRing0 service cleanup.** With an elevated host, LibreHardwareMonitor drops `perfcore.sys` and
    registers a kernel service (`R0perfcore`); it is not unloaded on exit, leaving a zombie service
    entry behind. On plugin unload (and on `process.on('exit')` as a fallback) the plugin runs

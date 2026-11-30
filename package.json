@@ -62,7 +62,6 @@
     "locale/zh.json",
     "docs/DETAIL.md",
     "docs/DESIGN-v2.md",
-    "docs/DEMO.md",
     "icon.svg",
     "README.md",
     "lib/trace-rows.js",
