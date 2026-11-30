@@ -54,7 +54,7 @@ downgrade the host first, or wait for a matching plugin release.
   independent of the host front-end module system: KPI cards, trend charts, process table, turn
   breakdown, tool ranking, slow events, alerts and the diagnosis text. The HTML is cached in memory
   for 60 s.
-- **Agent tools and HTTP** — 11 `perf_*` tools (`perf_snapshot`, `perf_series`, `perf_slow`,
+- **Agent tools and HTTP** — 13 `perf_*` tools (`perf_snapshot`, `perf_series`, `perf_slow`,
   `perf_turns`, `perf_procs`, `perf_trace`, `perf_compare`, `perf_mark`, `perf_reset`, `perf_logs`,
   `perf_alerts`). Scripts reach the same values over HTTP.
 
@@ -189,10 +189,11 @@ restarted; the runtime switch (`POST /perf/autolog?enabled=true|false`, implemen
 wins, and the endpoint reports `configEnabled: false`.
 
 When enabled, any process exceeding `autoLogCpuPct` (60% of one logical core) or `autoLogMemMb`
-(2000 MB) for `autoLogHoldSec` (5 s) starts a CSV segment in `tmp\logs-auto\`
-(`auto-<timestamp>-<process>-pid<PID>-<trigger>.csv`), capped at `autoLogDurationSec` (20 s) per
-segment. Before writing, the plugin checks whether that PID is already recorded by an explicit
-`perf_trace`; if so it stands down to avoid duplicate data.
+(2000 MB) starts a segment; a segment closes after `autoLogHoldSec` (20 s) below the threshold or
+`autoLogDurationSec` (300 s) in total, whichever comes first. Files are **one per day per process**:
+`tmp\logs-auto\auto-<yyyyMMdd>-<process>-pid<PID>.csv` (appended, header written once). Before
+writing, the plugin checks whether that PID is already being recorded by an explicit `perf_trace`;
+if so it stands down to avoid duplicate data.
 
 ## Alerts
 

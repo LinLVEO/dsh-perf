@@ -59,7 +59,7 @@
 | 1 | `Sec-Fetch-Site: same-site` 被当成放行 —— 回环地址上**其它端口**的页面（本地 dev server、本地工具界面）用一张 `<img>` 就能打 7 个副作用端点 | 真 `http.Server` + 桩 ctx：`GET /perf/reset` 带 `sec-fetch-site: same-site`（不带 Origin，等价 `<img referrerpolicy=no-referrer>`）→ **200 且真清零** | `same-site` 一律拒，只留 `same-origin` / `none` / 无头 |
 | 2 | DNS rebinding：`Host` 是唯一信任锚点，而且完全由客户端给 | 原始 socket：`Host: evil.example` + `Origin: http://evil.example` → **200 执行 reset** | 新增 `hostIsTrusted()`：主机名必须是回环名，且端口必须等于 `req.socket.localPort` |
 | 3 | `trace` 的 `out`、`compare` 的 `files` 接受任意绝对路径 | `out=..\..\ui\panel.html` 可把面板覆成 CSV；`files=["C:\Windows\win.ini"]` 成了文件可读性探针 | 两者都收进 `tmp\logs-manual` 沙箱（`insideLogsManual()`） |
-| 4 | `/perf/logs` 同步全量读盘，且跨站可打 | 20MB 单文件实测 537ms，全部占用宿主事件循环 | 加 32MB/次读取预算，超了只读文件尾部，并在回包里标 `bytesBudgetExceeded` |
+| 4 | `/perf/logs` 同步全量读盘，且跨站可打 | 20MB 单文件实测 537ms，全部占用宿主事件循环 | 加每次查询的读取预算（初版 32MB；复验发现"额度耗尽后反而退化成全量读"，**最终定为 4MB** 并改成循环 readSync），超了只读文件尾部，回包标 `bytesBudgetExceeded` |
 | 5 | 面板无 `X-Frame-Options` / CSP，而它自己会调 `procs`（起引擎）与 `diag`（写盘） | `<iframe src=".../perf/panel">` 实测 200，响应头两个字段都是 undefined | `x-frame-options: DENY` + `frame-ancestors 'none'` 的 CSP |
 | 6 | 面板 12 处 `innerHTML` 直接拼数据，且与宿主主界面同源 | 当前数据面受限（NTFS 不许 `<` 进文件名），属潜伏风险 | 加 `esc()`，所有动态值转义 |
 | 7 | `httpGuard.denied` 拿请求头原文当对象键 → 可被无限注水 | 任意变化的 Origin 都能加键，内存与 diag 响应体同步涨 | 改固定枚举（cross-site / same-site / untrusted-host / origin / referer / fetch-site / not-loopback / other）+ 最近 5 条环形 |
@@ -205,7 +205,7 @@ selftest                   84 passed, 0 failed
 7. **人看 / 机器看双形态，同源**：
    - 机器：`GET /perf/diag` → JSON（含 `versionGate` / `deps` / `attribution` / `eventProbe` / `report`）
    - 人看：`GET /perf/diag?format=text` → 纯文本；`tmp\诊断报告.txt` → 落盘文件（启动 5 秒后 + 每次查询写，30 秒节流）
-8. **新增 `诊断.ps1`（安装前置检查）**：只读，**不依赖插件是否已加载**，检查平台 / 宿主路径与版本 / `engines.dsh` 范围 / 七个关键文件体积 / profile 挂载行 / node_modules 解析 /（可选 `-Port`）端点。退出码 0/1/2 机械判定。
+8. **新增 `diagnose.ps1`（安装前置检查）**：只读，**不依赖插件是否已加载**，检查平台 / 宿主路径与版本 / `engines.dsh` 范围 / 七个关键文件体积 / profile 挂载行 / node_modules 解析 /（可选 `-Port`）端点。退出码 0/1/2 机械判定。
 9. **文档**：README 安装节开头加「⚠️ 第 0 步（必做）：先跑环境诊断，再安装」；DETAIL.md 加 `Before you install`。
 
 ### 验了什么
@@ -213,7 +213,7 @@ selftest                   84 passed, 0 failed
 | 项 | 结果 |
 |---|---|
 | `selftest` | **81 passed / 0 failed**（新增 21 条：诊断契约、版本门、client 自报版本、ps1 存在与 BOM、文档提到诊断） |
-| `诊断.ps1` 实跑（`-Port 2397`） | exit 0，七段全 OK，读到宿主 `0.2.2-rc.3`、patch 挂载名 `@linlveo/dsh-perf`、bundles 7 项 |
+| `diagnose.ps1` 实跑（`-Port 2397`） | exit 0，七段全 OK，读到宿主 `0.2.2-rc.3`、patch 挂载名 `@linlveo/dsh-perf`、bundles 7 项 |
 | 踩坑修复 | PS 5.1 的 `Get-Content -Raw` 默认按 GBK 读 → 中文 JSON 解析失败；改用 `[System.IO.File]::ReadAllText(..., UTF8)` |
 
 ### 还欠什么
@@ -226,7 +226,7 @@ selftest                   84 passed, 0 failed
 
 | 想退什么 | 怎么做 |
 |---|---|
-| 退本轮诊断增强 | `apply` 外层包装可删（改回 `export function apply` 直接实现），`lib/diagnose.js` 与 `诊断.ps1` 可整文件删，不影响采集与工具 |
+| 退本轮诊断增强 | `apply` 外层包装可删（改回 `export function apply` 直接实现），`lib/diagnose.js` 与 `diagnose.ps1` 可整文件删，不影响采集与工具 |
 | 退版本门 | 删 `ENGINE_RANGE` 那段；不影响工具注册 |
 
 ---

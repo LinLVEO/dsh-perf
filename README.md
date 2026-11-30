@@ -11,8 +11,8 @@
 |---|---|---|
 | 这轮怎么这么慢 | `perf_turns` | 墙钟 = 工具耗时 + 模型/等待，一眼看出是谁拖的 |
 | 现在谁在吃 CPU / 内存 | `perf_procs` | 全机进程表：CPU、工作集、私有字节、句柄、线程、父 PID |
-| 是不是在漏 | `perf_leaks` | 斜率（MB/分钟、个/分钟）+ R² + 预计到上限时间，判 `leaking` / `stable` |
-| 漏的是哪类句柄 | `perf_handles` | `Timeout` / `TCPWrap` / `ProcessWrap` / `FSReqCallback`… 哪类在涨 |
+| 是不是在漏 | `perf_leaks` | 斜率（MB/分钟、个/分钟）+ R² + 预计到上限时间；四档 `leaking` / `suspicious` / `stable` / `insufficient`。判进程要先调过 `perf_procs` 攒样本（10 秒一条、留 30 分钟） |
+| 漏的是哪类句柄 | `perf_handles` | 每类的 `之前 → 现在（Δ）` + 人话含义 + 最可疑的一类（单类涨 ≥5 且占总增量 ≥30% 才判可疑） |
 | 某个工具为什么老超时 | `perf_slow` | 分位耗时 p50/p90/p99 与失败数 |
 | 改完到底快没快 | `perf_trace` + `perf_compare` | 两份采样并排，给差值 |
 | 昨晚那次尖峰是谁 | `perf_logs` | 按时间窗查自动日志（超阈值才写盘） |
@@ -56,8 +56,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File diagnose.ps1
 # ① 官方 CLI（转发 pnpm）—— 推荐
 dsh plugin add @linlveo/dsh-perf
 # ② 桌面端「插件」页 → Add plugin → 填 @linlveo/dsh-perf@latest
-# ③ 开发/自用：把插件目录链进 profile（目录名必须等于包名）
-#    mklink /J %USERPROFILE%\.dsh\profiles\desktop\node_modules\@linlveo\dsh-perf <本目录>
+# ③ 开发/自用：把插件目录链进 profile。路径必须是 node_modules\<scope>\<name>，
+#    即 node_modules\@linlveo\dsh-perf（@linlveo 这一级目录也要先建好）。
 #    再在 profile 的 cordis.patch.yml 里 insert 一段：id: perf-probe / name: '@linlveo/dsh-perf'
 ```
 
@@ -85,7 +85,12 @@ dsh plugin add @linlveo/dsh-perf
 ## HTTP 端点
 
 脚本与 curl 用同一份数据，`GET` 带 query 或 `POST` 带 JSON body 等价。
-**只读**：`snapshot` `series` `turns` `slow` `marks` `logs` `alerts` `self` `debug` `leaks` `handles` `panel`。
+
+**端口从哪来**：宿主端口每次启动都会变（桌面端随机分配）。它就是你浏览器地址栏里 `dsh web` 的端口，
+也可以看宿主启动输出，或 `netstat -ano | findstr LISTENING` 里 `DeepSeek Harness.exe` 占的那个。
+`diagnose.ps1 -Port <端口>` 也能直接验一条端点。
+
+只读：`snapshot` `series` `turns` `slow` `marks` `logs` `alerts` `self` `debug` `leaks` `handles` `panel`。
 有副作用的端点（`reset` `autolog` `trace` `compare` `mark` `update` `diag` `procs` —— 会写盘、拉起进程或打外网，因此要求同源）。`logs` 不是写操作，但它同步读盘、单次就能占住事件循环几百毫秒，也过同一道闸。
 
 ```powershell
@@ -98,14 +103,32 @@ Invoke-RestMethod "http://127.0.0.1:<端口>/perf/leaks?target=perfcore.exe"
 
 ## 配置项（`cordis.patch.yml` 的 `config`）
 
+采样相关：
+
 | 键 | 默认 | 说明 |
 |---|---|---|
 | `tickMs` | `1000` | 进程内采样间隔 |
 | `engineIntervalMs` | `500` | 引擎采样间隔（实际一轮约 1.2 s） |
-| `warnElP99Ms` | `200` | 事件循环 p99 超此值记告警，`0` = 关 |
+| `retainSec` | `900` | 进程内序列保留点数（= 秒） |
+| `maxSamples` | `1000` | 每个工具保留的耗时样本数（分位用它算） |
 | `slowToolMs` | `800` | 工具耗时超过此值算「慢」 |
-| `retainSec` | `900` | 进程内序列保留点数 |
+| `turnWindow` | `20` | 快照里带多少条最近轮次 |
+| `warnElP99Ms` | `200` | 事件循环 p99 超此值记告警，`0` = 关 |
 | `dir` | `''` | 额外落盘目录（JSONL），空 = 不落 |
+
+自动日志（**默认关闭**，`autoLogEnabled: true` 且重启宿主才生效）：
+
+| 键 | 默认 | 说明 |
+|---|---|---|
+| `autoLogEnabled` | `false` | 总开关 |
+| `autoLogCpuPct` | `60` | 某进程 CPU ≥ 此值（逻辑核）开始记一段 |
+| `autoLogMemMb` | `2000` | 工作集 ≥ 此值（MB）也算超阈值 |
+| `autoLogHoldSec` | `20` | 连续低于阈值多久收尾 |
+| `autoLogDurationSec` | `300` | 单段最长时长 |
+| `autoLogFileWarnMb` | `64` | 单个日志文件超此体积记告警 |
+| `retentionDays` | `7` | 超期日志自动清理 |
+
+运行时暂停/恢复：`/perf/autolog?enabled=false`（但配置为 `false` 时这个开关不生效）。
 
 ## 口径（最容易出错的三条）
 
@@ -151,7 +174,7 @@ lib/engine-health.js      引擎健康状态机 + 结算判定
 lib/winring0.js           WinRing0 服务清理
 engine\perfcore.exe       采集引擎（FLINT_CHAN 写的原生程序）
 engine\HwBridge.dll       硬件桥（LHM 编成的原生 DLL，必须与 exe 同目录）
-scripts\selftest.mjs      离线自检（175 条断言）
+scripts\selftest.mjs      离线自检（175 条断言；引擎在跑时另有 7 条活体，总 182）
 scripts\guard-live.mjs    端点防护真链路验证
 scripts\handle-probe.ps1  句柄按对象类型枚举
 scripts\live-test.mjs     对着运行中的宿主逐项打端点
