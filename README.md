@@ -6,7 +6,7 @@
 > **前端只有一行状态条**：DSH 内挂 `shell.bottom`（`client.js`，约 11 KB，纯 ASCII），完整数据由插件自己吐 HTML
 > 到 `/perf/panel`，不经过宿主前端模块系统。宿主侧只用到 `dsh.client` 声明与 `slots` / `tools` / `webServer` 三个 service。
 
-`v0.2.3` ｜ Windows x64 ｜ **零运行时依赖**（引擎是原生 exe）｜ DSH 全家 6 个进程工作集合计约 1.8 GB（随负载浮动），插件自耗约 1.2% 逻辑核
+`v0.2.4` ｜ Windows x64 ｜ **零运行时依赖**（引擎是原生 exe）｜ DSH 全家 6 个进程工作集合计约 1.8 GB（随负载浮动），插件自耗约 1.2% 逻辑核
 
 ---
 
@@ -14,7 +14,7 @@
 
 **是什么** — 三层采样：进程内（事件循环延迟、工具与每轮开销归因）、进程级（约 190 个进程 × 8 维度，直查 Win32，随系统负载浮动）、硬件级（温度 / 功耗 / 显存 / GPU 利用率）。
 
-**谁在用** — agent 调 11 个 `perf_*` 工具；人看底栏一行或 `/perf/panel`；脚本打 `/perf/*`。三者同一份数据。
+**谁在用** — agent 调 12 个 `perf_*` 工具；人看底栏一行或 `/perf/panel`；脚本打 `/perf/*`。三者同一份数据。
 
 **它回答什么**
 
@@ -160,7 +160,7 @@ New-Item -ItemType Junction `
 
 | 宿主版本 | 状态 | 依据 |
 |---|---|---|
-| `0.2.2-rc.3` | ✅ **实机验证** | 长期运行验证；152 条断言（引擎在跑时另有 7 条活体快照断言）+ 实机端点巡检 |
+| `0.2.2-rc.3` | ✅ **实机验证** | 长期运行验证；165 条断言（引擎在跑时另有 7 条活体快照断言）+ 实机端点巡检 |
 | `0.2.2-rc.4` `0.2.2-rc.5` | 🟡 契约审计通过，未实机冒烟 | 官方升级指南 rc.3→rc.4→rc.5 只有两条无关变更（DeepSeek 拒答错误码改名、网页搜索默认提供方）；`session/event` 签名、`dsh.client` 声明、`slots` 机制三处契约逐字未变 |
 | `0.2.3-alpha.*` | ⚪ 未审计 | alpha 线，随时可能变 |
 | `< 0.2.0` 或 `>= 0.3.0` | ❌ 不在声明范围 | `engines.dsh` 不覆盖；诊断脚本会直接报出来 |
@@ -267,6 +267,7 @@ perf_compare labels:["改前","改后"]
 | `perf_reset` | 实验前清场 | — | 清统计（采样序列保留） |
 | `perf_logs` | **查某个时间段谁在吃资源**（复盘卡顿/渲染/安装） | `since` `until` `pid` `name` `minCpu` `limit` | 按 pid 聚合的 cpu 均值/p95/峰值、工作集首末、样本数、覆盖文件数 + 时间窗内原始行 |
 | `perf_alerts` | 确认有没有出过告警、定时巡检 | `limit` `since` `clear` | 两类告警（单个日志文件超 `autoLogFileWarnMb`、事件循环 p99 超 `warnElP99Ms`）+ 日志目录概览 |
+| `perf_leaks` | 判某个进程是不是在漏内存/句柄、证明改完不漏了 | `target` `minPoints` `minSpanSec` `rssMbPerMin` `handlesPerMin` | 斜率（MB/分钟、个/分钟）、R²、预计到达上限的分钟数、判定 `leaking`/`suspicious`/`stable`/`insufficient` |
 
 > **HTTP 通道与工具是同一份数据的两个入口**。全部端点（`GET` 带 query，或 `POST` 带 JSON body）：
 >
@@ -275,6 +276,7 @@ perf_compare labels:["改前","改后"]
 > | `snapshot` `series` `turns` `slow` `procs` `trace` `compare` | 与同名 `perf_*` 工具等价 |
 > | `marks` / `mark` | 读 / 写性能标记 |
 > | `logs` / `alerts` | 与 `perf_logs` / `perf_alerts` 等价 |
+> | `leaks` | 泄漏判定：斜率 + R² + 预计到达上限时间（`target=self` 或进程名/pid） |
 > | `reset` / `self` / `debug` | 清统计 / 采集器自耗 / 内部状态与配置 |
 > | `autolog` | 自动写盘开关与文件计数 |
 > | `update` | 查 npm 新版；`?mode=preview` 预演某版本是否适配当前宿主 |
@@ -578,7 +580,7 @@ dsh plugin add @linlveo/dsh-perf@0.1.3 --profile desktop   # 指定 profile
 
 ```
 dsh-perf/
-  host.js                   Host 半：采集聚合 + /perf/* 端点 + 11 个工具 + 自动日志 + 自检
+  host.js                   Host 半：采集聚合 + /perf/* 端点 + 12 个工具 + 自动日志 + 自检
   client.js                 前端：只挂 shell.bottom 一行状态条（约 11 KB，全 ASCII，避免编码问题）
   ui/panel.html             自托管面板（完整数据，不经过宿主前端模块系统）
   diagnose.ps1              安装前环境诊断（只读，七项检查，退出码 0/1/2）
@@ -589,10 +591,13 @@ dsh-perf/
     logstore.js             日志存储与时间窗检索
     diagnose.js             诊断文本组装与落盘（人看的那份）
     http-guard.js           /perf/* 两道闸：loopback 限定 + 副作用端点同源校验
+    engine-health.js        引擎健康状态机 + 自动日志结算判定（可离线测）
+    winring0.js             WinRing0 内核服务清理（退出时 sc stop + sc delete）
+    leakdetect.js           泄漏判定：最小二乘斜率 + R² + 预计到达上限的分钟数
   engine/
     perfcore.exe            采集引擎（FLINT_CHAN 写的，31 KB，零运行时）
     HwBridge.dll            硬件桥（LHM 编成的原生 DLL，必须与 exe 同目录）
-  scripts/selftest.mjs      离线自检（152 条断言，退出码 0/1；引擎在跑时另有 7 条活体断言）
+  scripts/selftest.mjs      离线自检（165 条断言，退出码 0/1；引擎在跑时另有 7 条活体断言）
   scripts/check-update.mjs  手动跑一次更新检查（复用 host.js 的同一份 checkUpdate）
   scripts/live-test.mjs     对着运行中的宿主逐项打端点
   scripts/guard-live.mjs    端点防护的真链路验证（桩 ctx 起端口，打跨站/同源两类请求）
@@ -624,7 +629,7 @@ copy perfcore.exe <插件目录>\engine\
 # · host.js        → 必须重启 dsh web（Host 模块已加载进内存，热重载不重新 import）
 
 # 自检（离线，测纯函数 + 快照契约，不碰网络）
-node scripts\selftest.mjs           # 152 passed（看 fixed 那一行）才算过；退出码 1 = 有失败
+node scripts\selftest.mjs           # 165 passed（看 fixed 那一行）才算过；退出码 1 = 有失败
 
 # 联调（在线，逐项打端点，顺带跑一次忙等 vs 睡眠的对照）
 node scripts\live-test.mjs          # 打印 result: N passed / M warnings；退出码 1 = 有失败

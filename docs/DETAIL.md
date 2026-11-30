@@ -116,7 +116,26 @@ Note on `Host`: the header is normalised through `new URL()` before being compar
 reverse proxy or SSH tunnel the `Host` port no longer equals `socket.localPort`, so side-effecting
 endpoints answer 403 by design; `security.recent` in `/perf/diag` records it as `untrusted-host`.
 
+## Leak detection (`lib/leakdetect.js`)
+
+`perf_leaks` answers "is this process actually leaking" with numbers instead of eyeballing a chart:
+
+- **least-squares slope** normalised to per-minute (MB/min for RSS, handles/min),
+- **R²** so a sawtooth (GC, engine recycling, sampling jitter) is not mistaken for a leak,
+- **minimum sample size** (6 points and 120 s) so a single bump cannot trigger it,
+- **time to limit** extrapolated from the current slope.
+
+Targets: `self` (the host, using the in-process sampling ring) or any process by name/pid (using a
+30-minute ring of per-process working set and handle counts recorded on each `perf_procs` snapshot).
+
+Why this exists: the 2026-12-01 engine leak was invisible on a chart for the first hour (+1.7 handles/s,
++3 MB/min) and had to be measured by hand with `Get-Process` over half an hour. The same numbers now come
+out of `perf_leaks` directly, and `scripts/handle-probe.ps1` splits a handle leak by object type
+(`Mutant` / `File` / `Event` / …) when the slope says handles are the problem.
+
 ## Engine lifecycle (P0-1 / P0-2 / P0-4)
+
+
 
 Three things now happen around the sampling engine, all decided in `lib/engine-health.js` and
 `lib/winring0.js` so they can be tested offline:

@@ -27,7 +27,7 @@ window.__ModuleLoader__.load({
      * 打开 DevTools 看到 `[dsh-perf] client loaded` = 模块进图且执行了；
      * 看不到 = 前端没加载（宿主 boot 清单里没有本插件，或加载失败）。
      */
-    const CLIENT_VERSION = '0.2.3'
+    const CLIENT_VERSION = '0.2.4'
     console.log('[dsh-perf] client loaded v' + CLIENT_VERSION + ' · slot=shell.bottom')
     const React = require('react')
     const h = React.createElement

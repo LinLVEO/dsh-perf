@@ -27,6 +27,7 @@ import { WRITE_ENDPOINTS as GUARD_WRITE, COSTLY_ENDPOINTS, guardRequest, writeGu
 import { createEngineHealth, pidsToSettle, stepEngineHealth, spawnPolicy, applySpawnPolicy } from '../lib/engine-health.js'
 // WinRing0 服务清理：注入假 runner，跑状态机（真去动系统服务的调用只在宿主退出时发生）
 import { cleanupWinRing0, describeCleanup } from '../lib/winring0.js'
+import { fitLine, judgeLeak, LEAK_DEFAULTS } from '../lib/leakdetect.js'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.resolve(HERE, '..')
@@ -253,7 +254,7 @@ const handleStart = hostSrc.indexOf('const handle = async (endpoint, args) => {'
 const handleEnd = hostSrc.indexOf("code: 'BAD_ENDPOINT'")
 const handleSrc = handleStart >= 0 && handleEnd > handleStart ? hostSrc.slice(handleStart, handleEnd) : ''
 const cases = [...handleSrc.matchAll(/case\s+['"]([\w-]+)['"]\s*:/g)].map((m) => m[1])
-const READ_ONLY_ENDPOINTS = new Set(['snapshot', 'series', 'turns', 'slow', 'marks', 'logs', 'alerts', 'self', 'debug'])
+const READ_ONLY_ENDPOINTS = new Set(['snapshot', 'series', 'turns', 'slow', 'marks', 'logs', 'alerts', 'self', 'debug', 'leaks'])
 const unclassified = cases.filter((c) => !GUARD_WRITE.has(c) && !READ_ONLY_ENDPOINTS.has(c))
 // if/三目里带出来的端点字面量也算：if (endpoint === 'evil') 这种绕过不能被漏掉
 const inlineEndpoints = [...handleSrc.matchAll(/endpoint\s*===\s*['"]([\w-]+)['"]/g)].map((m) => m[1])
@@ -366,6 +367,41 @@ check('describeCleanup stays quiet when nothing was left behind', describeCleanu
 // 热重载安全：退出钩子只能挂一次，否则每次重载都多一个 process.on('exit') 监听器
 check('exit hook is registered once per process (reload-safe)',
   hostSrc.indexOf('EXIT_HOOK_FLAG') >= 0 && hostSrc.indexOf('globalThis[EXIT_CLEANUP_KEY]') >= 0)
+
+console.log('== leak detection (slope + R²) ==')
+// 为什么测这一节：这次的 perfcore 泄漏在图上要跑一小时才看得清，肉眼判"涨没涨"不可靠。
+// 判定逻辑是纯函数，所以直接喂三种典型形状：线性上升（真泄漏）、水平线（稳定）、锯齿（假阳性来源）。
+const mkSeries = (fn, n, stepMs) => Array.from({ length: n }, (_, i) => Object.assign({ ts: i * stepMs }, fn(i)))
+const fitLin = fitLine([0, 1, 2, 3], [10, 20, 30, 40])
+check('fitLine: 完美线性斜率 = 10', Math.abs(fitLin.slope - 10) < 1e-9, 'slope=' + fitLin.slope)
+check('fitLine: 完美线性 R² = 1', Math.abs(fitLin.r2 - 1) < 1e-9, 'r2=' + fitLin.r2)
+check('fitLine: 少于两点返回 0 斜率', fitLine([1], [5]).slope === 0)
+
+const leakRss = mkSeries((i) => ({ rssMb: 100 + i * 2, handles: 200 + i * 3 }), 30, 10000)
+const vLeak = judgeLeak(leakRss)
+check('judgeLeak: 每 10 秒 +2MB → leaking', vLeak.verdict === 'leaking', vLeak.verdict + ' ' + vLeak.reasons.join(';'))
+check('judgeLeak: 斜率归一到每分钟（2MB/10s = 12MB/min）', Math.abs(vLeak.rssSlopePerMin - 12) < 0.01, String(vLeak.rssSlopePerMin))
+check('judgeLeak: 给出到达上限的预计分钟数', vLeak.etaRssMin !== null && vLeak.etaRssMin > 0, String(vLeak.etaRssMin))
+
+const stable = mkSeries((i) => ({ rssMb: 100 + (i % 2), handles: 200 + (i % 3) }), 30, 10000)
+check('judgeLeak: 水平/小幅抖动 → stable', judgeLeak(stable).verdict === 'stable', judgeLeak(stable).verdict)
+
+const sawtooth = mkSeries((i) => ({ rssMb: i % 2 === 0 ? 100 : 180, handles: 200 }), 30, 10000)
+check('judgeLeak: 大锯齿不算泄漏（R² 低）', judgeLeak(sawtooth).verdict !== 'leaking', judgeLeak(sawtooth).verdict)
+
+const few = mkSeries((i) => ({ rssMb: 100 + i * 5, handles: 200 + i * 5 }), 3, 10000)
+check('judgeLeak: 点太少判不了 → insufficient', judgeLeak(few).verdict === 'insufficient')
+
+const shortSpan = mkSeries((i) => ({ rssMb: 100 + i * 5, handles: 200 }), 12, 5000)
+check('judgeLeak: 跨度不足 2 分钟 → insufficient', judgeLeak(shortSpan).verdict === 'insufficient')
+
+const handlesOnly = mkSeries((i) => ({ rssMb: 100, handles: 200 + i * 8 }), 30, 10000)
+const vHnd = judgeLeak(handlesOnly)
+check('judgeLeak: 只有句柄涨也算 leaking', vHnd.verdict === 'leaking' && Math.abs(vHnd.handlesSlopePerMin - 48) < 0.5,
+  vHnd.verdict + ' ' + vHnd.handlesSlopePerMin)
+check('judgeLeak: 阈值可覆盖（把句柄阈值调高就不算泄漏）',
+  judgeLeak(handlesOnly, { handlesPerMin: 999 }).verdict !== 'leaking')
+check('LEAK_DEFAULTS 提供默认阈值', LEAK_DEFAULTS.minPoints === 6 && LEAK_DEFAULTS.minSpanSec === 120 && LEAK_DEFAULTS.minR2 === 0.8)
 
 console.log('== diagnostics contract (人看的 / 机器看的) ==')
 // 机器看的：/perf/diag 的 JSON 必须带这些字段

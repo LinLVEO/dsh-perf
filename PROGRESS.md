@@ -6,6 +6,50 @@
 
 ---
 
+## 2026-12-01 03:30 · **引擎句柄泄漏根治（找到真根因）+ perf_leaks 上线**
+
+### 根因（前两轮猜 LHM / 句柄未关，都错了）
+
+`gpu_init()` 在主循环里**每轮都被调用**，而本机的显存计数器**永远初始化失败**
+（快照里 `gpu_dbg=[0,0,0,0]`、`gpu_mem_mb` 恒 0）。失败路径 `return 0` 之前**从不 `PdhCloseQuery`** ——
+于是每轮泄漏一个 PDH query，连带它的 `Mutant` 与内核对象。
+
+`scripts/handle-probe.ps1` 的两点对照直接给出了证据：`Mutant` 与一个查不出名字的类型
+**成对每 60 秒 +50**（1.67/s），与 perfcore 整体句柄斜率 1.7/s 完全吻合。
+
+### 修法（perfcore.fl，两行级别）
+
+1. `g_gputried`：初始化只尝试一次，失败不再每轮重来；
+2. 五条候选路径全失败时 `PdhCloseQuery(g_gpuq); g_gpuq = 0;` 再返回。
+
+### 实测
+
+| 场景 | 修复前 | 修复后 |
+|---|---|---|
+| 手动跑引擎 60 秒 | +103（1.72/s） | **+3（0.05/s）** |
+| 手动跑引擎 180 秒 | — | +4，句柄锯齿后回落（240↔245） |
+| 插件接管（spawn） | — | 247 句柄稳定，`gaps=[]` |
+
+顺带用开关文件做了完整二分（`perfcore.no-scan/no-hw/no-gpumem/no-file`）：
+**全关也照样 1.95/s** —— 这一步把 LHM、toolhelp、PDB、文件写全部排除，才把视线逼到 `gpu_init`。
+
+### 新增：`perf_leaks`（工具 + `/perf/leaks` 端点）
+
+- `lib/leakdetect.js`：最小二乘斜率（每分钟归一）+ R² + 最小样本量（6 点 / 120 秒）+ 预计到达上限分钟数
+- 判定四档：`leaking` / `suspicious` / `stable` / `insufficient`
+- 目标：`self`（宿主自身，走进程内序列）或任意进程名/pid（走 30 分钟的进程级环形，10 秒一条、留最大 120 个进程）
+- `scripts/handle-probe.ps1`：句柄按对象类型分（这次定位就靠它）
+
+### 还欠
+
+1. **内存仍以约 3 MB/分钟增长**（句柄已经稳了）。嫌疑是 LHM 的托管分配在 NativeAOT 宿主里不被回收；
+   试过"每 30 秒强制 GC + 每 5 分钟 Close/Reopen"（新 DLL 已编好放在 `libcs\hwbridge\out\`）——**实测无效**，已回退。
+   插件侧 `recycle`（RSS ≥600MB 回收）仍是兜底。
+2. `perfcore.fl` 的改动在 `E:\FLINT-lab`，需同步到 `E:\FLINT_CHAN`（对外仓库以它为准）。
+3. 引擎二进制已替换（`engine\perfcore.exe` 33280 B），旧版备份 `perfcore.exe.bak-20261201-泄漏定位前`。
+
+---
+
 ## 2026-12-01 · **独立验收：挖出两个真绕过 + 一批假绿断言，已全部修掉**
 
 ### 挖出什么（都是实测复现，不是推测）

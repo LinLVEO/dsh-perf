@@ -1,6 +1,6 @@
 {
   "name": "@linlveo/dsh-perf",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "type": "module",
   "publishConfig": {
     "access": "public"
@@ -69,6 +69,7 @@
     "lib/http-guard.js",
     "lib/engine-health.js",
     "lib/winring0.js",
+    "lib/leakdetect.js",
     "scripts/selftest.mjs",
     "scripts/check-update.mjs",
     "scripts/demo-load.mjs",

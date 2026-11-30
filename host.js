@@ -38,6 +38,8 @@ import { WRITE_ENDPOINTS, guardRequest } from './lib/http-guard.js'
 import { createEngineHealth, pidsToSettle, stepEngineHealth, applySpawnPolicy, ENGINE_RESTART_AFTER_MS } from './lib/engine-health.js'
 // WinRing0 内核服务的清理（P0-4）：进程退出时自己停服务 + 删服务项
 import { cleanupWinRing0, describeCleanup } from './lib/winring0.js'
+// 泄漏判定（斜率 + R²），纯函数，离线可测
+import { judgeLeak, LEAK_DEFAULTS } from './lib/leakdetect.js'
 
 export const name = 'perf-probe'
 
@@ -823,8 +825,8 @@ function applyInner(ctx, rawConfig) {
       ring0Cleanup: { attempted: ring0Cleanup.attempted, result: ring0Cleanup.result },
       entrypoints: {
         panel: '/perf/panel',
-        tools: ['perf_snapshot', 'perf_series', 'perf_slow', 'perf_turns', 'perf_procs', 'perf_trace', 'perf_compare', 'perf_mark', 'perf_reset', 'perf_logs', 'perf_alerts'],
-        http: ['/perf/snapshot', '/perf/procs', '/perf/series', '/perf/turns', '/perf/slow', '/perf/logs', '/perf/alerts', '/perf/update', '/perf/diag'],
+        tools: ['perf_snapshot', 'perf_series', 'perf_slow', 'perf_turns', 'perf_procs', 'perf_trace', 'perf_compare', 'perf_mark', 'perf_reset', 'perf_logs', 'perf_alerts', 'perf_leaks'],
+        http: ['/perf/snapshot', '/perf/procs', '/perf/series', '/perf/turns', '/perf/slow', '/perf/logs', '/perf/alerts', '/perf/leaks', '/perf/update', '/perf/diag'],
       },
     }
   }
@@ -1594,6 +1596,8 @@ function ensureGpuCounterPath() {
     }
     const ageMs = Math.max(0, Date.now() - mtimeMs)
     const list = Array.isArray(j.list) ? j.list : []
+    // 顺手留一条历史：perf_leaks 靠它判任意进程的泄漏趋势（10 秒节流，开销可忽略）
+    try { recordProcHist(list, Date.now()) } catch (error) { /* 历史记不上不能影响快照本身 */ }
     const totals = list.reduce((acc, p) => {
       acc.cpu += Number(p.cpu) || 0
       acc.ws += Number(p.ws) || 0
@@ -1638,6 +1642,80 @@ function ensureGpuCounterPath() {
         handles: p.h,
         threads: p.th,
       })),
+    }
+  }
+
+  // ---------- 4c. 泄漏检测（P0-1/P0-2 的"看得见"那一半）----------
+  /**
+   * 进程级历史：每次 procs 快照留一条精简记录（10 秒节流、只留占用最大的 120 个进程、30 分钟）。
+   *
+   * 为什么不在 `agg.series` 里做：那里只有**宿主自己**的指标。而 2026-12-01 这次真正的泄漏
+   * 发生在另一个进程（perfcore）身上 —— 只有把「每个进程的 工作集/句柄」连续记下来，
+   * 才能对任意目标跑同一套斜率判定。这也是这次定位靠命令行手工量了半小时的原因。
+   */
+  const PROC_HIST_MIN_MS = 10000
+  const PROC_HIST_MAX = 180
+  const PROC_HIST_TOP = 120
+  const procHist = []
+
+  function recordProcHist(list, now) {
+    const last = procHist.length > 0 ? procHist[procHist.length - 1] : null
+    if (last !== null && now - last.ts < PROC_HIST_MIN_MS) return
+    const rows = list.slice()
+      .sort((x, y) => (Number(y.ws) || 0) - (Number(x.ws) || 0))
+      .slice(0, PROC_HIST_TOP)
+      .map((p) => ({
+        pid: Number(p.pid) || 0,
+        name: String(p.name || ''),
+        wsMb: Math.round(((Number(p.ws) || 0) / 1024) * 10) / 10,
+        handles: Number(p.h) || 0,
+      }))
+    procHist.push({ ts: now, rows })
+    if (procHist.length > PROC_HIST_MAX) procHist.shift()
+  }
+
+  /** 把某目标的历史抽成 judgeLeak 要的序列：name 或 pid 都认。 */
+  function histSeries(target) {
+    const asPid = Number(target)
+    const usePid = Number.isFinite(asPid) && asPid > 0
+    const out = []
+    for (const h of procHist) {
+      const row = h.rows.find((r) => (usePid ? r.pid === asPid : r.name === target))
+      if (row !== undefined) out.push({ ts: h.ts, rssMb: row.wsMb, handles: row.handles })
+    }
+    return out
+  }
+
+  /**
+   * 泄漏报告：`target` 支持 `self`（宿主自身，走 agg.series）、进程名、pid。
+   * 判定逻辑在 lib/leakdetect.js（斜率 + R² + 样本量三重条件），这里只负责取数与打包。
+   */
+  function leaksReport(args) {
+    const a = args || {}
+    const target = typeof a.target === 'string' && a.target !== ''
+      ? a.target
+      : (a.pid !== undefined && a.pid !== null && a.pid !== '' ? String(a.pid) : 'self')
+    const opts = {
+      minPoints: a.minPoints > 0 ? a.minPoints : LEAK_DEFAULTS.minPoints,
+      minSpanSec: a.minSpanSec > 0 ? a.minSpanSec : LEAK_DEFAULTS.minSpanSec,
+      rssMbPerMin: a.rssMbPerMin > 0 ? a.rssMbPerMin : LEAK_DEFAULTS.rssMbPerMin,
+      handlesPerMin: a.handlesPerMin > 0 ? a.handlesPerMin : LEAK_DEFAULTS.handlesPerMin,
+    }
+    if (target === 'self') {
+      const pts = agg.series.map((p) => ({ ts: p.ts, rssMb: p.rssMb, handles: p.handles }))
+      const v = judgeLeak(pts, { ...opts, limitMb: 4096, limitHandles: 100000 })
+      return { ok: true, target: 'self', source: 'series', points: pts.length, ...v }
+    }
+    const series = histSeries(target)
+    const v = judgeLeak(series, { ...opts, limitMb: 6144, limitHandles: 20000 })
+    return {
+      ok: true,
+      target,
+      source: 'procHist',
+      /** 历史里该目标出现过几次（10 秒一次）；少于 minPoints 判不了 */
+      points: series.length,
+      histWindowSec: procHist.length > 1 ? Math.round((procHist[procHist.length - 1].ts - procHist[0].ts) / 1000) : 0,
+      ...v,
     }
   }
 
@@ -2300,6 +2378,7 @@ function ensureGpuCounterPath() {
         case 'logs': return { ok: true, value: queryLogsAll(args) }
         case 'alerts': return { ok: true, value: { ok: true, count: alerts.length, list: alerts.slice(-((args || {}).limit || 50)) } }
         case 'procs': return { ok: true, value: await procsSnapshot(args) }
+        case 'leaks': return { ok: true, value: leaksReport(args) }
         case 'trace': return { ok: true, value: await traceProcess(args) }
         case 'compare': return { ok: true, value: await compareTraces(args) }
         case 'diag': {
@@ -2754,6 +2833,42 @@ function ensureGpuCounterPath() {
             for (const x of list) lines.push(x.at + ' [' + x.kind + '] ' + x.message)
           }
           return { value: { ok: true, count: alerts.length, list, stats: st }, content: [{ type: 'text', text: lines.join('\n') }] }
+        },
+      },
+      {
+        name: 'perf_leaks',
+        description: '【何时用】怀疑某个进程内存或句柄在涨（"跑一晚上就占 1GB""句柄好几万"）、要证明"改完确实不漏了"、或排查本插件自己的自耗增长时用。对目标做最小二乘拟合：给斜率（MB/分钟、个/分钟）、拟合可信度 R²、以及按当前速率到达阈值的预计时间。目标可以是 self（宿主自身，取进程内采样序列）、进程名（如 perfcore、DeepSeek Harness.exe）或 pid。判定要斜率与 R² 同时达标，且样本 ≥6 点 / ≥2 分钟，避免把锯齿或一次抖动当成泄漏。',
+        parameters: {
+          type: 'object',
+          properties: {
+            target: { type: 'string', description: 'self（默认，宿主自身）｜进程名（大小写敏感，如 perfcore.exe）｜pid 数字' },
+            minPoints: { type: 'number', description: '至少要几个采样点（默认 6）' },
+            minSpanSec: { type: 'number', description: '采样跨度至少多少秒（默认 120）' },
+            rssMbPerMin: { type: 'number', description: '内存斜率阈值 MB/分钟（默认 1.0）' },
+            handlesPerMin: { type: 'number', description: '句柄斜率阈值 个/分钟（默认 30）' },
+          },
+          required: [],
+        },
+        execute(args) {
+          const v = leaksReport(args)
+          const lines = []
+          const label = v.target === 'self' ? '宿主自身' : String(v.target)
+          lines.push('泄漏判定：' + label + '（' + v.source + '，' + v.points + ' 点' + (v.spanSec ? ' / ' + v.spanSec + 's' : '') + '）')
+          const verdictText = v.verdict === 'leaking' ? '⚠ 判定为泄漏'
+            : v.verdict === 'suspicious' ? '⚠ 有上升趋势但不稳'
+              : v.verdict === 'stable' ? '稳定 ✅' : '样本不足（先把 perf_procs 多打几次，或等宿主跑两分钟）'
+          lines.push('结论：' + verdictText)
+          if (v.points > 0) {
+            lines.push('内存：' + v.rssSlopePerMin + ' MB/分钟（R²=' + v.rssR2 + '，区间内共 ' + v.rssDeltaMb + ' MB）'
+              + (v.etaRssMin !== null ? '，按此速率约 ' + v.etaRssMin + ' 分钟到 4GB' : ''))
+            lines.push('句柄：' + v.handlesSlopePerMin + ' 个/分钟（R²=' + v.handlesR2 + '，区间内共 ' + v.handlesDelta + ' 个）'
+              + (v.etaHandlesMin !== null ? '，按此速率约 ' + v.etaHandlesMin + ' 分钟到 2 万' : ''))
+          }
+          for (const r of v.reasons) lines.push('- ' + r)
+          if (v.verdict === 'leaking') {
+            lines.push('下一步：用 perf_series 看 R 曲线找拐点；进程级还要看 perf_procs 的 ws/h 变化；句柄类泄漏可用 scripts/handle-probe.ps1 按类型分（File/Mutant/Event…）。')
+          }
+          return { value: v, content: [{ type: 'text', text: lines.join('\n') }] }
         },
       },
     ]
