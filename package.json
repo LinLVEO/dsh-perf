@@ -1,11 +1,11 @@
 {
   "name": "@linlveo/dsh-perf",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "type": "module",
   "publishConfig": {
     "access": "public"
   },
-  "description": "DSH 性能侦测台：三层采样（进程内事件循环/工具与轮次开销归因、进程级 Win32 原生引擎、硬件温度功耗显存与 GPU 利用率），提供 11 个 perf_* 工具、自托管面板 /perf/panel 与 GET|POST /perf/* 端点。前端不依赖宿主前端模块系统（无 dsh.client 声明），引擎为 FLINT_CHAN 写的 31KB 原生 exe，零运行时依赖。",
+  "description": "DSH 性能侦测台：三层采样（进程内事件循环/工具与轮次开销归因、进程级 Win32 原生引擎、硬件温度功耗显存与 GPU 利用率），提供 11 个 perf_* 工具、窗口底栏状态条（dsh.client + shell.bottom slot，约 11KB）、自托管面板 /perf/panel 与 GET|POST /perf/* 端点。引擎为 FLINT_CHAN 写的 31KB 原生 exe，零运行时依赖。",
   "keywords": [
     "dsh",
     "dsh-plugin",
@@ -55,12 +55,16 @@
     "README.md",
     "lib/trace-rows.js",
     "lib/logstore.js",
+    "lib/http-guard.js",
+    "lib/engine-health.js",
+    "lib/winring0.js",
     "scripts/selftest.mjs",
     "scripts/check-update.mjs",
     "scripts/demo-load.mjs",
     "scripts/live-test.mjs",
+    "scripts/guard-live.mjs",
+    "scripts/doc-check.mjs",
     "engine/perfcore.exe",
-    "engine/perfcore-admin.exe",
     "engine/HwBridge.dll",
     "LICENSE"
   ],

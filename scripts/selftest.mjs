@@ -17,10 +17,16 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { readTraceRows, summarizeRows, summarizeGroups, pickTargets } from '../lib/trace-rows.js'
-import { dayKey, autoFileName, appendSegment, scanStats, queryLogs, parseTime } from '../lib/logstore.js'
+import { dayKey, autoFileName, appendSegment, scanStats, queryLogs, parseTime, readRows } from '../lib/logstore.js'
 // 直接 import 宿主半拿真代码里的 cmpVersion（不是复制一份来测）
 import { cmpVersion } from '../host.js'
 import { describeError, writeReport, mark } from '../lib/diagnose.js'
+// 端点防护是真代码，直接跑正例/负例（字符串断言抓不到"把 cross-site 判反了"这种错）
+import { WRITE_ENDPOINTS as GUARD_WRITE, COSTLY_ENDPOINTS, guardRequest, writeGuardReason, remoteIsLoopback } from '../lib/http-guard.js'
+// 引擎健康判定同样是纯函数，真跑状态迁移而不是查字符串
+import { createEngineHealth, pidsToSettle, stepEngineHealth } from '../lib/engine-health.js'
+// WinRing0 服务清理：注入假 runner，跑状态机（真去动系统服务的调用只在宿主退出时发生）
+import { cleanupWinRing0, describeCleanup } from '../lib/winring0.js'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.resolve(HERE, '..')
@@ -159,6 +165,159 @@ check('package.json dsh.testedOn is a non-empty list', Array.isArray(pkg.dsh && 
 check('host.js exports previewUpdate (read-only preview)', hostSrc.indexOf('export async function previewUpdate') >= 0)
 check('update endpoint supports mode=preview', hostSrc.indexOf("mode === 'preview'") >= 0)
 
+console.log('== endpoint guard: loopback + write-origin (P0-3) ==')
+// 为什么要测：/perf/* 曾经对任何来源无条件响应，一张 <img src="http://127.0.0.1:PORT/perf/reset"> 就能清统计。
+const reqOf = (remoteAddress, headers) => ({ socket: { remoteAddress }, headers: headers || {} })
+const HOST = '127.0.0.1:4608'
+// 读取预算测试用的小 CSV（用完即删，不留在 tmp 里）
+const LOCAL_CSV_FOR_BUDGET = path.join(ROOT, 'tmp', '_selftest-budget.csv')
+fs.mkdirSync(path.dirname(LOCAL_CSV_FOR_BUDGET), { recursive: true })
+fs.writeFileSync(LOCAL_CSV_FOR_BUDGET, [
+  '# label=budget',
+  'ts,iso,pid,name,cpu_pct,ws_kb,priv_kb,handles,threads',
+  '1000,2026-11-27T10:00:00Z,100,python.exe,10,100000,50000,10,4',
+  '1500,2026-11-27T10:00:00Z,100,python.exe,20,110000,55000,11,4',
+].join('\n') + '\n', 'utf8')
+check('write endpoint list covers reset/autolog/trace/compare/mark/update/diag/procs',
+  ['reset', 'autolog', 'trace', 'compare', 'mark', 'update', 'diag', 'procs'].every((e) => GUARD_WRITE.has(e)))
+check('read endpoint list does NOT contain snapshot/series/turns/slow', !GUARD_WRITE.has('snapshot') && !GUARD_WRITE.has('series') && !GUARD_WRITE.has('turns') && !GUARD_WRITE.has('slow'))
+
+// 闸一：非本机一律拒
+const gLan = guardRequest(reqOf('192.168.1.20', { host: '192.168.1.20:4608' }), 'snapshot')
+check('LAN address rejected even for a read endpoint', gLan.ok === false && gLan.code === 'NOT_LOOPBACK')
+check('127.0.0.1 accepted', guardRequest(reqOf('127.0.0.1'), 'snapshot').ok === true)
+check('::1 accepted', guardRequest(reqOf('::1'), 'snapshot').ok === true)
+check('::ffff:127.0.0.1 accepted', guardRequest(reqOf('::ffff:127.0.0.1'), 'snapshot').ok === true)
+
+// 闸二：写端点同源
+const gCross = guardRequest(reqOf('127.0.0.1', { host: HOST, 'sec-fetch-site': 'cross-site' }), 'reset')
+check('cross-site <img> on /perf/reset is blocked', gCross.ok === false && gCross.code === 'CROSS_SITE_BLOCKED',
+  JSON.stringify(gCross))
+const gOk = guardRequest(reqOf('127.0.0.1', { host: HOST, 'sec-fetch-site': 'same-origin', origin: 'http://' + HOST }), 'reset')
+check('same-origin POST/GET on /perf/reset passes', gOk.ok === true, JSON.stringify(gOk))
+const gScript = guardRequest(reqOf('127.0.0.1', { host: HOST }), 'reset')
+check('plain local script (no Origin, no Sec-Fetch) passes', gScript.ok === true)
+const gForeign = guardRequest(reqOf('127.0.0.1', { host: HOST, origin: 'http://evil.example' }), 'trace')
+check('foreign Origin on a write endpoint is blocked', gForeign.ok === false && gForeign.code === 'CROSS_SITE_BLOCKED')
+const gRef = guardRequest(reqOf('127.0.0.1', { host: HOST, referer: 'http://127.0.0.1:9999/page' }), 'autolog')
+check('referer from another port is blocked (Host mismatch)', gRef.ok === false && gRef.code === 'CROSS_SITE_BLOCKED')
+const gJunk = guardRequest(reqOf('127.0.0.1', { host: HOST, origin: 'not-a-url' }), 'mark')
+check('unparsable Origin is blocked (fail closed)', gJunk.ok === false)
+check('read endpoint still reachable cross-site (no side effect)', guardRequest(reqOf('127.0.0.1', { host: HOST, 'sec-fetch-site': 'cross-site' }), 'snapshot').ok === true)
+check('/perf/panel itself is not a write endpoint', guardRequest(reqOf('127.0.0.1', { host: HOST, 'sec-fetch-site': 'cross-site' }), 'panel').ok === true)
+check('writeGuardReason accepts sec-fetch-site=none (地址栏直开)', writeGuardReason({ headers: { host: HOST, 'sec-fetch-site': 'none' } }) === '')
+// 2026-12-01 安全验收挖出来的两条真绕过，各留一条回归断言
+check('same-site is rejected (127.0.0.1:其它端口的页面发 <img>)', writeGuardReason({ headers: { host: HOST, 'sec-fetch-site': 'same-site' } }) === 'same-site')
+check('forged Host is rejected even with matching Origin (DNS rebinding)',
+  writeGuardReason({ headers: { host: 'evil.example', origin: 'http://evil.example' } }).indexOf('untrusted-host') === 0)
+check('Host whose port differs from socket.localPort is rejected',
+  writeGuardReason({ headers: { host: '127.0.0.1:4608' }, socket: { localPort: 1234 } }).indexOf('untrusted-host') === 0)
+check('Host matching socket.localPort passes',
+  writeGuardReason({ headers: { host: '127.0.0.1:4608' }, socket: { localPort: 4608 } }) === '')
+check('localhost hostname is accepted',
+  writeGuardReason({ headers: { host: 'localhost:4608' }, socket: { localPort: 4608 } }) === '')
+// 比较口径：Host 的原样串与 Origin 规范化后的 host 必须同口径，否则大小写/尾点会被误判跨源
+check('Host: LOCALHOST + Origin: localhost 视为同源（大小写不误伤）',
+  writeGuardReason({ headers: { host: 'LOCALHOST:4608', origin: 'http://localhost:4608' } }) === '')
+check('Host with trailing dot still matches', writeGuardReason({ headers: { host: '127.0.0.1.:4608', origin: 'http://127.0.0.1:4608' } }) === '')
+check('case-different foreign host is still rejected',
+  writeGuardReason({ headers: { host: 'local:4608', origin: 'http://other:4608' } }).indexOf('untrusted-host') === 0 ||
+  writeGuardReason({ headers: { host: 'local:4608', origin: 'http://other:4608' } }).indexOf('origin-mismatch') === 0)
+const HOSTNAMES = { headers: { host: HOST } }
+for (const addr of ['127.0.0.2', '::1', '0:0:0:0:0:0:0:1', '::ffff:127.0.0.1', '::ffff:7f00:1']) {
+  check('loopback accepted: ' + addr, remoteIsLoopback({ socket: { remoteAddress: addr } }) === true)
+}
+check('non-loopback rejected: 10.0.0.5', remoteIsLoopback({ socket: { remoteAddress: '10.0.0.5' } }) === false)
+// logs 有真实 IO 成本 → 与副作用端点共用一道闸
+check('COSTLY_ENDPOINTS contains logs', COSTLY_ENDPOINTS.has('logs'))
+check('cross-site /perf/logs is blocked (costly but read-only)', guardRequest(reqOf('127.0.0.1', { host: HOST, 'sec-fetch-site': 'cross-site' }), 'logs').ok === false)
+check('same-origin /perf/logs passes', guardRequest(reqOf('127.0.0.1', { host: HOST, 'sec-fetch-site': 'same-origin', origin: 'http://' + HOST }), 'logs').ok === true)
+// 读取预算：0 额度必须"不读"，不能退化成全量读（2026-12-01 复验实测的 P1）
+check('readRows with zero budget reads nothing', readRows(LOCAL_CSV_FOR_BUDGET, 0).length === 0)
+check('readRows with a byte budget still parses rows', readRows(LOCAL_CSV_FOR_BUDGET, 4096).length > 0)
+check('diag exposes security section', hostSrc.indexOf('security: {') >= 0 && hostSrc.indexOf('deniedTotal') >= 0)
+check('host.js imports the guard module', hostSrc.indexOf("from './lib/http-guard.js'") >= 0)
+
+// 端点登记完整性：handle() 里每新增一个 case，都必须落进「副作用端点」或「只读端点」两张表之一。
+// 这条是 2026-12-01 验收建议的：纯分类靠人记，迟早漏（diag/procs 第一版就漏了）。
+const handleStart = hostSrc.indexOf('const handle = async (endpoint, args) => {')
+const handleEnd = hostSrc.indexOf("code: 'BAD_ENDPOINT'")
+const handleSrc = handleStart >= 0 && handleEnd > handleStart ? hostSrc.slice(handleStart, handleEnd) : ''
+const cases = [...handleSrc.matchAll(/case\s+['"]([\w-]+)['"]\s*:/g)].map((m) => m[1])
+const READ_ONLY_ENDPOINTS = new Set(['snapshot', 'series', 'turns', 'slow', 'marks', 'logs', 'alerts', 'self', 'debug'])
+const unclassified = cases.filter((c) => !GUARD_WRITE.has(c) && !READ_ONLY_ENDPOINTS.has(c))
+// if/三目里带出来的端点字面量也算：if (endpoint === 'evil') 这种绕过不能被漏掉
+const inlineEndpoints = [...handleSrc.matchAll(/endpoint\s*===\s*['"]([\w-]+)['"]/g)].map((m) => m[1])
+const inlineUnclassified = inlineEndpoints.filter((c) => !GUARD_WRITE.has(c) && !READ_ONLY_ENDPOINTS.has(c))
+check('every handle() case is classified (write or read-only)', cases.length > 0 && unclassified.length === 0, 'unclassified=' + unclassified.join(','))
+check('no unclassified endpoint literal inside handle()', inlineUnclassified.length === 0, 'unclassified=' + inlineUnclassified.join(','))
+
+console.log('== engine watchdog + auto-log settlement (P1-4) ==')
+// 为什么是行为测试：这一节原来是 8 条 hostSrc.indexOf 字符串断言，2026-12-01 验收实测
+// 「把 bug 改回去、只把旧代码抄进注释」仍然全绿 —— 等于没有门禁。判定已抽到 lib/engine-health.js。
+const AUTO_CFG = { autoLogDurationSec: 60, autoLogHoldSec: 5 }
+const mkTrack = (startTs, lastAbove) => new Map([[7, { startTs, lastAbove }]])
+check('settle: 单段超时长 → 结算（闲置只有 100ms，只可能靠 duration 命中）', pidsToSettle(mkTrack(0, 59900), 60000, AUTO_CFG).length === 1)
+check('settle: 连续低于阈值够久 → 结算', pidsToSettle(mkTrack(95000, 94000), 100000, AUTO_CFG).length === 1)
+check('settle: 两样都没到 → 不结算', pidsToSettle(mkTrack(90000, 98000), 100000, AUTO_CFG).length === 0)
+check('settle: 空表安全', pidsToSettle(new Map(), 1, AUTO_CFG).length === 0)
+check('settle: 非 Map 入参不炸', pidsToSettle(null, 1, AUTO_CFG).length === 0)
+
+const WD = { residentOwned: true }
+const wd0 = createEngineHealth()
+const grace = stepEngineHealth(wd0, { ageMs: -1, now: 1000, uptimeMs: 1000, ...WD })
+check('watchdog: 加载宽限期内不判 stale', grace.action === 'none' && grace.state.stale === false)
+const first = stepEngineHealth(grace.state, { ageMs: -1, now: 20000, uptimeMs: 20000, ...WD })
+check('watchdog: 宽限期后判 stale', first.action === 'stale' && first.state.stale === true && first.first === true)
+check('watchdog: 首次异常记下 interruptedSince', first.state.interruptedSince === 20000)
+const after10s = stepEngineHealth(first.state, { ageMs: -1, now: 30000, uptimeMs: 30000, ...WD })
+check('watchdog: downSec 从首次算（10s）', after10s.state.downSec === 10 && after10s.first === false)
+const due = stepEngineHealth(after10s.state, { ageMs: -1, now: 50000, uptimeMs: 50000, ...WD })
+check('watchdog: 满 30s 触发重启', due.action === 'restart')
+const notOwned = stepEngineHealth(after10s.state, { ageMs: -1, now: 50000, uptimeMs: 50000, residentOwned: false })
+check('watchdog: 不是自己起的引擎不重启', notOwned.action === 'stale')
+const stillDown = stepEngineHealth(due.state, { ageMs: -1, now: 60000, uptimeMs: 60000, ...WD })
+check('watchdog: 重启后 downSec 不归零（仍从首次算=40s）', stillDown.state.downSec === 40)
+const back = stepEngineHealth(stillDown.state, { ageMs: 200, now: 62000, uptimeMs: 62000, ...WD })
+check('watchdog: 恢复后 stale 清掉且记真实中断时长', back.action === 'recovered' && back.state.stale === false && back.state.lastOutageSec === 42)
+check('watchdog: 恢复后 interruptedSince 归零', back.state.interruptedSince === 0)
+check('watchdog: 恢复后 lastRestartAt 归零（下次异常重新等满 30s）', back.state.lastRestartAt === 0)
+check('watchdog: 恢复后再异常能重新触发重启',
+  stepEngineHealth(back.state, { ageMs: -1, now: 100000, uptimeMs: 100000, ...WD }).action === 'stale')
+
+// P0-1 / P0-2 的缓解路径：引擎自己吃太胖就回收（RSS/句柄红线）
+const healthy = createEngineHealth()
+const recWs = stepEngineHealth(healthy, { ageMs: 100, now: 60000, uptimeMs: 60000, residentOwned: true, engineWsMb: 700, engineHandles: 100 })
+check('watchdog: 引擎 RSS 越线 → 回收', recWs.action === 'recycle' && recWs.reason.indexOf('rss=') >= 0)
+const recHd = stepEngineHealth(healthy, { ageMs: 100, now: 60000, uptimeMs: 60000, residentOwned: true, engineWsMb: 50, engineHandles: 9000 })
+check('watchdog: 引擎句柄越线 → 回收', recHd.action === 'recycle' && recHd.reason.indexOf('handles=') >= 0)
+check('watchdog: 不是自己起的引擎不回收',
+  stepEngineHealth(healthy, { ageMs: 100, now: 60000, uptimeMs: 60000, residentOwned: false, engineWsMb: 700, engineHandles: 9000 }).action === 'none')
+check('watchdog: 资源正常不回收',
+  stepEngineHealth(healthy, { ageMs: 100, now: 60000, uptimeMs: 60000, residentOwned: true, engineWsMb: 50, engineHandles: 100 }).action === 'none')
+
+console.log('== winring0 service cleanup (P0-4) ==')
+// 为什么可测：`sc.exe` 调用被抽成可注入的 runner，所以状态机（存在/不存在/删失败）能在离线跑，
+// 而真正动系统服务只发生在宿主退出那一刻。
+const fakeRun = (answers) => (args) => answers[args[0] + ':' + args[1]] || { status: 1, out: '' }
+check('non-Windows is skipped', cleanupWinRing0({ platform: 'linux' }).skipped === 'platform:linux')
+const rMissing = cleanupWinRing0({ platform: 'win32', run: fakeRun({}), services: ['R0perfcore'] })
+check('missing service is left alone', rMissing.missing.length === 1 && rMissing.deleted.length === 0)
+const rOk = cleanupWinRing0({
+  platform: 'win32',
+  services: ['R0perfcore'],
+  run: fakeRun({ 'query:R0perfcore': { status: 0, out: '' }, 'stop:R0perfcore': { status: 0, out: '' }, 'delete:R0perfcore': { status: 0, out: '' } }),
+})
+check('existing service is stopped then deleted', rOk.stopped.length === 1 && rOk.deleted.length === 1)
+const rFail = cleanupWinRing0({
+  platform: 'win32',
+  services: ['R0perfcore'],
+  run: fakeRun({ 'query:R0perfcore': { status: 0, out: '' }, 'stop:R0perfcore': { status: 5, out: 'access denied' }, 'delete:R0perfcore': { status: 5, out: 'access denied' } }),
+})
+check('delete failure is reported instead of thrown', rFail.failed.length === 1 && rFail.failed[0].step === 'delete')
+check('describeCleanup reports deletion', describeCleanup(rOk).indexOf('已删除服务') >= 0)
+check('describeCleanup stays quiet when nothing was left behind', describeCleanup(rMissing) === '无残留服务')
+
 console.log('== diagnostics contract (人看的 / 机器看的) ==')
 // 机器看的：/perf/diag 的 JSON 必须带这些字段
 check('host.js has diagReport()', hostSrc.indexOf('function diagReport(') >= 0)
@@ -169,7 +328,8 @@ check('startup banner prints version + services', hostSrc.indexOf('已加载 · 
 // 插件起不来时也要留报告：apply 必须包一层
 check('apply is wrapped (applyInner + rethrow)', hostSrc.indexOf('function applyInner(') >= 0 && hostSrc.indexOf('throw error') > hostSrc.indexOf('function applyInner('))
 // 版本门
-check('host version gate uses engines range', hostSrc.indexOf("const ENGINE_RANGE = '>=0.2.0 <0.3.0'") >= 0)
+// 版本区间只应有一个来源：package.json 的 engines.dsh（早期代码里硬编码过一份，改一处忘一处）
+check('host version gate reads engines.dsh from package.json', hostSrc.indexOf('const ENGINE_RANGE') >= 0 && hostSrc.indexOf('pkg.engines') >= 0)
 check('probeHost tries process.execPath path', hostSrc.indexOf('execPath') >= 0)
 // mark() 名字撞车回归：host.js 里 perf_mark 工具也叫 mark，诊断符号必须走别名
 check('reportLines uses diagMark (not shadowed by perf_mark)', hostSrc.indexOf('diagMark(d.') >= 0)
@@ -257,6 +417,7 @@ fs.rmSync(logDir, { recursive: true, force: true })
   check('scanStats 统计到 1 个文件', st.files === 1 && st.bytes > 0, 'files=' + st.files + ' bytes=' + st.bytes)
 }
 fs.rmSync(logDir, { recursive: true, force: true })
+try { fs.rmSync(LOCAL_CSV_FOR_BUDGET, { force: true }) } catch (error) { /* 忽略 */ }
 
 console.log('')
 console.log('result: ' + pass + ' passed, ' + fail + ' failed')

@@ -6,6 +6,109 @@
 
 ---
 
+## 2026-12-01 · **独立验收：挖出两个真绕过 + 一批假绿断言，已全部修掉**
+
+### 挖出什么（都是实测复现，不是推测）
+
+| # | 问题 | 怎么复现的 | 修法 |
+|---|---|---|---|
+| 1 | `Sec-Fetch-Site: same-site` 被当成放行 —— 回环地址上**其它端口**的页面（本地 dev server、本地工具界面）用一张 `<img>` 就能打 7 个副作用端点 | 真 `http.Server` + 桩 ctx：`GET /perf/reset` 带 `sec-fetch-site: same-site`（不带 Origin，等价 `<img referrerpolicy=no-referrer>`）→ **200 且真清零** | `same-site` 一律拒，只留 `same-origin` / `none` / 无头 |
+| 2 | DNS rebinding：`Host` 是唯一信任锚点，而且完全由客户端给 | 原始 socket：`Host: evil.example` + `Origin: http://evil.example` → **200 执行 reset** | 新增 `hostIsTrusted()`：主机名必须是回环名，且端口必须等于 `req.socket.localPort` |
+| 3 | `trace` 的 `out`、`compare` 的 `files` 接受任意绝对路径 | `out=..\..\ui\panel.html` 可把面板覆成 CSV；`files=["C:\Windows\win.ini"]` 成了文件可读性探针 | 两者都收进 `tmp\logs-manual` 沙箱（`insideLogsManual()`） |
+| 4 | `/perf/logs` 同步全量读盘，且跨站可打 | 20MB 单文件实测 537ms，全部占用宿主事件循环 | 加 32MB/次读取预算，超了只读文件尾部，并在回包里标 `bytesBudgetExceeded` |
+| 5 | 面板无 `X-Frame-Options` / CSP，而它自己会调 `procs`（起引擎）与 `diag`（写盘） | `<iframe src=".../perf/panel">` 实测 200，响应头两个字段都是 undefined | `x-frame-options: DENY` + `frame-ancestors 'none'` 的 CSP |
+| 6 | 面板 12 处 `innerHTML` 直接拼数据，且与宿主主界面同源 | 当前数据面受限（NTFS 不许 `<` 进文件名），属潜伏风险 | 加 `esc()`，所有动态值转义 |
+| 7 | `httpGuard.denied` 拿请求头原文当对象键 → 可被无限注水 | 任意变化的 Origin 都能加键，内存与 diag 响应体同步涨 | 改固定枚举（cross-site / same-site / untrusted-host / origin / referer / fetch-site / not-loopback / other）+ 最近 5 条环形 |
+| 8 | **假绿门禁**：P1-4 那 8 条断言全是 `hostSrc.indexOf` 字符串匹配 | 把 bug 原样改回去、只把旧代码抄进注释 → 断言仍全绿 | 判定抽到 `lib/engine-health.js`（纯函数），selftest 改成喂状态、断言迁移；并用变异测试验证 |
+
+### 验证
+
+```
+node scripts/selftest.mjs      138 passed, 0 failed   （行为断言：结算 5 条 + watchdog 11 条 + 守卫/预算 27 条）
+node scripts/guard-live.mjs    20 passed, 0 failed    （same-site / 伪造 Host / 端口不符 / logs 跨站 / compare 穿越 等负对照）
+node scripts/doc-check.mjs     全部通过（新增门禁：README 的副作用端点清单必须 ≡ WRITE_ENDPOINTS）
+```
+
+变异测试记录：把 `lib/engine-health.js` 里的 `idleMs >= holdMs` 改成 `idleMs >= holdMs * 1000` → `settle: 连续低于阈值够久 → 结算` 立即 FAIL（119 passed / 1 failed），改回后恢复全绿。这一步证明新断言不是摆设。
+
+### 第二轮复验（同一批代理，改完之后）
+
+复验又挖出 2 个真问题、2 个回归、4 个断言盲区，全部已修：
+
+| # | 问题 | 怎么复现的 | 修法 |
+|---|---|---|---|
+| 1 | **P1 读取预算形同虚设**：预算耗尽后 `allowance = 0` 被 `readRows` 当成"不限量"，退化成全量读 | 6×8MB 造件直调 `queryLogs`：**1617ms、读了 94% 的行** | 预算 <=0 直接 `break`；`readRows(f, 0)` 返回空；`readSync` 改成循环读到满（单次读会留 NUL 尾巴，导致"查不到行"） |
+| 2 | **P2 `compare` 相对路径分支没过沙箱**：绝对路径被拦，`..\..\package.json` 照样能打开 | `POST /perf/compare {"files":["..\\..\\package.json","..\\..\\README.md"]}` 实测把沙箱外文件打开了 | 相对分支同样先 `insideLogsManual()` 再 `existsSync` |
+| 3 | **P4 误伤**：`Host` 用原样串、`Origin` 用规范化 host 比较，大小写/尾点被判跨源 | `Host: LOCALHOST:4608` + `Origin: http://localhost:4608` → 403 | 两边都过 `new URL()` 规范化 |
+| 4 | **P3 回归（设计取舍）**：反代 / SSH 隧道下副作用端点全 403 | `net` 转发 8254→8247 实测写端点 403 | 保持（否则反代可绕闸二），写进 README 与 DETAIL 的注意事项 |
+| 5 | **N1 自愈失效**：引擎"活着但不写快照"时 `ensureEngine()` 恒返回 `reused`，watchdog 每 30s 白转、还把"没动手"记成失败 | 读返回值集合与 `engineState` 调用链 | restart 分支先 `kill()` 卡死实例再 spawn；`reused`/`backoff` 单列计数器 |
+| 6 | **N2/N3 断言盲区**：`duration` 分支被 `hold` 条件兜住；`lastRestartAt` 恢复归零无断言 | 变异测试：改坏 `lifeMs >= durationMs` 0 条翻转 | 用例改成 `mkTrack(0, 59900)`（只可能靠 duration 命中）+ 补 `lastRestartAt === 0` 与"恢复后再挂能重新触发"两条 |
+| 7 | **N4 分类断言可绕**：只认单引号 `case '...'` | 把 `case 'reset':` 改双引号后 cases 少 1 仍绿 | 正则放宽到单双引号，并额外扫 `endpoint === '...'` 字面量 |
+| 8 | **N5 diag 文案没同步**：`security.note` 还写"cross-site 直接拒" | 读 `/perf/diag` 的 note | 改成完整规则（含 same-site、Host 白名单、logs） |
+
+预算实测（48MB / 6 个文件）：**1617ms → 113ms**，`bytesBudgetExceeded: true`，只读前 4MB（57456 行）。
+
+### 还欠什么
+
+1. 宿主仍在跑旧代码（`/perf/diag` 里还没有 `security` / `engineWatchdog` 两段），要重启才生效。
+2. P0-1 / P0-2 引擎泄漏、P0-4 驱动服务卸载（要动 FLC 源码与系统服务，需拍板）。
+3. 同机任意进程仍可直接调全部端点 —— 这是设计边界，不是漏洞；真要隔离得多用户 token。
+4. `tmp\_packcheck\` 与 `dist\*.tgz` 是上一轮的陈旧产物（里面还没有 `http-guard.js`），清不清由人定。
+
+---
+
+## 2026-12-01 · **P0-3 端点鉴权 + P1-4 引擎 watchdog**
+
+### 改了什么
+
+1. **端点两道闸（P0-3）**：判定抽成 `lib/http-guard.js` 的纯函数（`remoteIsLoopback` / `writeGuardReason` / `guardRequest`），`host.js` 的路由在 dispatch 之前调用。
+   - 闸一 loopback：`127.0.0.1` / `::1` / `::ffff:127.0.0.1` 之外一律 `403 NOT_LOOPBACK`。宿主若用非回环地址启动，这一层立刻生效。
+   - 闸二副作用端点同源：`reset` `autolog` `trace` `compare` `mark` `update` `diag` `procs` 八个有副作用的端点，`Sec-Fetch-Site: cross-site` 直接 403；没有 `Sec-Fetch-*` 时退回 `Origin`/`Referer` 与 `Host` 比对，不一致 403、解析不出也 403（fail closed）。清单按「跨站触发会不会留痕迹」定，不按名字：`diag` 会写诊断报告文件，`procs` 会 spawn 引擎 —— 这两个是自查时补进来的。
+   - 刻意放行：curl / `diagnose.ps1` / agent 工具不带这两个头 —— 否则 README 里每条一条命令示例都得先取 token。
+   - 拒绝按原因记账，`/perf/diag` 新增 `security` 段（`writeEndpoints` / `allowed` / `deniedTotal` / `denied`）。
+   - 为什么先看 `Sec-Fetch-Site`：它是浏览器自己打的标，页面脚本改不了；而 `<img>` / `<script>` 这类探测请求根本不会带 `Origin`，只查 `Origin` 的老思路对图片探针无效。
+2. **`autoTraceTick` 结算位置（P1-4 前半）**：结算逻辑抽成 `settleAutoTrack(now)`。原来快照偏旧时直接 `return`，把结算一起跳过 —— 引擎一挂，正在记的那一段永远收不了尾、数据全留在内存里。结算看的是墙钟（超时 / 连续低于阈值），与引擎刷不刷新无关，所以现在**先结算再决定采不采**。
+3. **`engineWatchdog()`（P1-4 后半）**：采样 tick 里每拍调一次。快照 10s 没更新 → `stale=true` + `console.warn` + `lastReason`；30s 仍未恢复且引擎是插件自己起的（`residentOwned`）→ 走 `ensureEngine()` 重启一次（它自带失败退避）。手动起的引擎不重启：两个实例抢写同一个快照文件只会让数据交错。
+4. **`scripts/guard-live.mjs`**：桩 ctx 把 `host.js` 的 `/perf` 路由挂到真 `http.Server` 上，打跨站 / 同源 / 纯脚本三类请求。不开宿主、不碰引擎。
+5. `package.json` 的 `files` 补 `lib/http-guard.js` 与 `scripts/guard-live.mjs`（漏加 = 发布版缺模块）。
+
+### 验了什么
+
+```
+node --check host.js           0
+node scripts/selftest.mjs      121 passed, 0 failed   （且断言从字符串断言改成真行为断言，见下方验收块）
+node scripts/guard-live.mjs    17 passed, 0 failed
+node scripts/doc-check.mjs     全部通过
+npm pack --dry-run             26 文件，含 http-guard.js / guard-live.mjs
+```
+
+guard-live 实测的四组对照（真端口，不是纯函数）：
+
+| 请求 | 结果 |
+|---|---|
+| `GET /perf/reset` 带 `Sec-Fetch-Site: cross-site` | 403 `CROSS_SITE_BLOCKED` |
+| `GET /perf/autolog?on=true` 带外来 `Origin` | 403 |
+| `GET /perf/reset` 同源 / 纯脚本 | 200 |
+| `GET /perf/snapshot` 跨站（只读） | 200，不受闸二影响 |
+| `GET /perf/diag` / `/perf/procs` 跨站（有副作用） | 403 |
+
+### 还欠什么
+
+1. **宿主仍在跑旧代码**，这些改动要重启 DSH 才生效；重启后按交接文件「下一步 1」的清单逐项看。
+2. P0-1 / P0-2 引擎内存与句柄泄漏（要动 FLC 源码 `apps/perfcore.fl`）。
+3. P0-4 WinRing0 服务（`R0perfcore`）退出不卸载 —— 要在宿主退出钩子里停服务 + `sc delete`，属于改系统服务，先拍板。
+4. 同机进程伪造 `Origin` 仍可绕；要多用户隔离就上一次性 token（原方案 B）。
+
+### 怎么退
+
+| 想退什么 | 怎么做 |
+|---|---|
+| 退端点防护 | 删 `lib/http-guard.js`，把 `host.js` 路由里 `guardRequest` 那段去掉（`git checkout -- host.js` 会连上轮改动一起丢） |
+| 退 watchdog | 删采样 tick 里的 `engineWatchdog()` 调用，`autoTraceTick` 保持新写法无害（先结算再返回本身就是修 bug） |
+| 退 guard-live | 删 `scripts/guard-live.mjs`，同步删 `package.json` `files` 里那行 |
+
+---
+
 ## 2026-11-30 01:40 · **四项欠账清完（进行中轮次 / trace 密度 / elP99 告警 / rc.5 契约审计）**
 
 ### 改了什么

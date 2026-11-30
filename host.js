@@ -32,6 +32,12 @@ import { appendSegment, scanStats, queryLogs, parseTime } from './lib/logstore.j
 // ⚠️ 诊断符号必须起别名：本文件里有个 `function mark(args)`（perf_mark 工具实现），
 // 直接 import 同名会把它遮蔽，mark(true) 会变成调用工具函数并返回对象 → 报告里出现 [object Object]。
 import { describeError, writeReport, mark as diagMark } from './lib/diagnose.js'
+// 端点防护（loopback + 副作用端点同源）与引擎健康判定都抽在 lib 里，
+// 好让 selftest 直接跑判定，而不是只查源码里有没有这一行（那正是假绿门禁的来源）。
+import { WRITE_ENDPOINTS, guardRequest } from './lib/http-guard.js'
+import { createEngineHealth, pidsToSettle, stepEngineHealth, ENGINE_RESTART_AFTER_MS } from './lib/engine-health.js'
+// WinRing0 内核服务的清理（P0-4）：进程退出时自己停服务 + 删服务项
+import { cleanupWinRing0, describeCleanup } from './lib/winring0.js'
 
 export const name = 'perf-probe'
 
@@ -528,12 +534,12 @@ function applyInner(ctx, rawConfig) {
       platform: process.platform + '/' + process.arch,
     },
     host: { version: 'unknown', installDir: 'unknown', source: 'none' },
-    services: { tools: false, webServer: false, clientModules: false },
+    services: { tools: false, webServer: false },
     client: {
       mode: 'self-hosted',
       page: '/perf/panel',
       tab: 'disabled',
-      reason: '前端走自托管静态页：不依赖 dsh.client / __DSH_BOOT__ / slot API（2026-11-29 决定）',
+      reason: '底栏通过 dsh.client 注册到 shell.bottom；完整面板走自托管 /perf/panel，不依赖宿主前端模块系统',
     },
     panel: { file: '', bytes: 0, readable: false },
     gaps: [],
@@ -601,7 +607,21 @@ function applyInner(ctx, rawConfig) {
    * 判出"不在范围"**不阻止运行**（降级而不是拒绝） —— 直接拒绝会让人以为插件坏了，
    * 而实际它大概率还能用；把结论写进 gaps，人一看就知道该不该升级。
    */
-  const ENGINE_RANGE = '>=0.2.0 <0.3.0'
+  /**
+   * 声明范围只保留**一个来源**：package.json 的 engines.dsh。
+   *
+   * 早期这里硬编码一份 `'>=0.2.0 <0.3.0'`，改 package.json 时很容易忘记同步 ——
+   * 那样版本门、诊断脚本、npm 元数据会各自判一件事，用户看到三种说法。
+   * 读不到 package.json 时才回落到这个默认值（正常安装不会走到）。
+   */
+  const ENGINE_RANGE = (() => {
+    try {
+      const pkg = JSON.parse(fs.readFileSync(path.join(PLUGIN_DIR, 'package.json'), 'utf8'))
+      const range = pkg.engines && typeof pkg.engines.dsh === 'string' ? pkg.engines.dsh : ''
+      if (range !== '') return range
+    } catch (error) { /* 回落 */ }
+    return '>=0.2.0 <0.3.0'
+  })()
   diag.versionGate = { range: ENGINE_RANGE, ok: null, note: '' }
   if (diag.host.version === 'unknown') {
     diag.versionGate.note = '宿主版本未知，无法判定'
@@ -619,8 +639,67 @@ function applyInner(ctx, rawConfig) {
     }
   }
 
+  // ---------- 0a-1. 依赖面降级项（P1-8）----------
+  /**
+   * 降级清单（`diag.gaps`）过去只覆盖 3 件事：宿主版本探测失败 / 版本不在范围 / 面板文件缺失。
+   * 而真正会让人"看着有、其实没数"的三件事全都不在里面：
+   *   · 引擎 exe 缺失 → 进程级数据永远空（perf_procs 报错、perf_trace 采不到、family 恒 null）
+   *   · HwBridge.dll 缺失 → 温度/功耗/显存恒 0，但字段还在，看起来像"机器就是不发热"
+   *   · 无 Ring0 权限 → cpu_pwr 恒 0、sys_pwr 不含 CPU（满载与空闲同值）
+   * 这三件事只体现在 `deps.*` 布尔或数字 0 上，不查 deps 的人根本不会想到要看。
+   * README 承诺"降级清单会告诉你降级了什么"，所以这里补齐 —— 每条都写清**影响什么**，
+   * 因为 gaps 是给人看的，只写"引擎缺失"等于没说。
+   */
+  function addGap(message) {
+    if (!diag.gaps.includes(message)) diag.gaps.push(message)
+  }
+
+  /** 读引擎快照里的 hw 段（只在"够新"时才认，旧数据不能用来判当前权限）。 */
+  function readSnapshotHw(maxAgeMs) {
+    try {
+      const st = fs.statSync(SNAPSHOT_FILE)
+      if (maxAgeMs > 0 && Date.now() - st.mtimeMs > maxAgeMs) return null
+      const j = JSON.parse(fs.readFileSync(SNAPSHOT_FILE, 'utf8'))
+      return j.hw !== null && typeof j.hw === 'object' ? j.hw : null
+    } catch (error) {
+      return null
+    }
+  }
+
+  /**
+   * 探一遍依赖面（幂等，可反复调）。前两项是纯文件检查，加载时就能判；
+   * 第三项要等引擎写出一份**新**快照才知道当前有没有 Ring0 权限，所以加载时判不出就先不写，
+   * 5 秒后的诊断报告那一轮再判一次（那时引擎已经跑起来了）。
+   */
+  function probeGaps() {
+    if (!fs.existsSync(ENGINE_EXE)) {
+      addGap('采集引擎缺失：engine\\perfcore.exe 不存在（多半被杀软隔离，或安装包不全）→ 进程级数据全部不可用：'
+        + 'perf_procs 报错、perf_trace 采不到样本、family（DSH 全家桶合计）恒为 null；'
+        + '本进程的 Node 指标（perf_snapshot / perf_series）不受影响')
+    }
+    const bridge = path.join(ENGINE_DIR, 'HwBridge.dll')
+    if (!fs.existsSync(bridge)) {
+      addGap('硬件桥缺失：engine\\HwBridge.dll 不存在 → 引擎读不到硬件层：cpu_temp / cpu_clock / cpu_pwr、'
+        + 'gpu_temp / gpu_pwr / 显存、sys_pwr 全部为 0；进程与系统层指标（CPU% / 内存 / 句柄）照常')
+    }
+    const hw = readSnapshotHw(10000)
+    if (hw !== null) {
+      const power = withGpuNormalize(hw).power
+      if (power !== null && power.complete === false) {
+        addGap('无 Ring0 权限（cpu_pwr 读不到）：CPU 功耗不可读，sys_pwr 因此不含 CPU 部分'
+          + '（满载与空闲同值，会明显偏小，别当整机总功耗用）→ 以管理员身份启动 DSH 可解，引擎会继承它的令牌')
+      }
+    }
+  }
+  probeGaps()
+
   /** 自托管面板页：读 ui/panel.html（60 秒缓存），读不到给内置最小页（数据端点照常可用）。 */
   let panelCache = { at: 0, text: '' }
+  // 端点防护的共享状态提前声明：diagReport() 与 HTTP 路由都要读它，放在前面可避免 TDZ。
+  // 判定函数本体在 lib/http-guard.js（可被 selftest 真跑），这里只记状态。
+  const httpGuard = { loopbackOnly: true, writeEndpoints: [...WRITE_ENDPOINTS], deniedTotal: 0, denied: {}, recent: [], allowed: 0 }
+  // WinRing0 服务清理状态（P0-4）：提前声明，diagReport() 要读它
+  const ring0Cleanup = { attempted: false, result: null }
   const PANEL_FILE = path.join(PLUGIN_DIR, 'ui', 'panel.html')
   function readPanelHtml() {
     const now = Date.now()
@@ -678,6 +757,23 @@ function applyInner(ctx, rawConfig) {
         tickMs: cfg.tickMs,
         engineIntervalMs: cfg.engineIntervalMs,
       },
+      /**
+       * 引擎存活状态（P1-4）：stale=true 时进程级/温度/GPU 显示的都是最后一次成功采样的值。
+       * `downSec` 从**首次**异常算起，不因中途重启归零（否则 diag 上永远显示"只挂了 3 秒"）。
+       */
+      engineWatchdog: {
+        stale: engineHealth.stale,
+        downSec: engineHealth.downSec,
+        interruptedSince: engineHealth.interruptedSince,
+        restarts: engineHealth.restarts,
+        recycleCount: engineHealth.recycleCount,
+        spawnFailures: engineHealth.spawnFailures,
+        reusedSkips: engineHealth.reusedSkips,
+        backoffSkips: engineHealth.backoffSkips,
+        lastRestartAt: engineHealth.lastRestartAt,
+        lastOutageSec: engineHealth.lastOutageSec,
+        lastReason: engineHealth.lastReason,
+      },
       /** 依赖面清单：换宿主版本后一条命令看清"哪个能力没拿到"，带实际字节数（不是只有布尔） */
       deps: (() => {
         const size = (f) => {
@@ -713,6 +809,18 @@ function applyInner(ctx, rawConfig) {
         toolNames: [...agg.tools.keys()],
         eventCounts: Object.fromEntries(agg.eventCounts),
       },
+      /** 端点防护现状：被拒的原因与次数都摆出来，别让人猜"为什么我的脚本 403 了" */
+      security: {
+        loopbackOnly: httpGuard.loopbackOnly,
+        writeEndpoints: httpGuard.writeEndpoints,
+        allowed: httpGuard.allowed,
+        deniedTotal: httpGuard.deniedTotal,
+        denied: httpGuard.denied,
+        recent: httpGuard.recent,
+        note: '全部端点只接受回环地址（127.0.0.0/8、::1、IPv4-mapped）；副作用与高成本端点（reset/autolog/trace/compare/mark/update/diag/procs/logs）另需同源：cross-site 与 same-site 直接拒，Origin/Referer 必须与 Host 一致，Host 必须是回环名且端口等于实际连接端口（挡 DNS rebinding），解析不出一律拒',
+      },
+      /** WinRing0 服务清理结果（P0-4）：退出时有没有真的把内核服务项删掉 */
+      ring0Cleanup: { attempted: ring0Cleanup.attempted, result: ring0Cleanup.result },
       entrypoints: {
         panel: '/perf/panel',
         tools: ['perf_snapshot', 'perf_series', 'perf_slow', 'perf_turns', 'perf_procs', 'perf_trace', 'perf_compare', 'perf_mark', 'perf_reset', 'perf_logs', 'perf_alerts'],
@@ -805,6 +913,15 @@ function applyInner(ctx, rawConfig) {
    */
   const manualTargets = new Set() // 正在被 perf_trace 记录的 pid
   const autoTrack = new Map() // pid -> { name, rows, startTs, lastAbove, peakCpu, peakWs, reason }
+  /**
+   * 上一次**引擎**的快照序号（j.ts，GetTickCount 毫秒）。
+   * 为什么需要（P1-6）：这个 tick 由宿主定时器驱动（cfg.tickMs = 1000ms），而引擎的真实节奏
+   * 由 LHM 的硬件快照钉在 ~1.2s 一轮（P1-3）。两者不同步，于是每几轮就会有一轮读到**同一个 j.ts**，
+   * 而我们又把 Date.now() 当 ts 写进 CSV —— 结果"看着像两条独立采样、其实是同一次引擎刷新"，
+   * 事后完全查不出来（CSV 只有 9 列、没有 engineTick 列，列结构本次不动）。
+   * trace 那条路径早就用 `j.ts === lastTs → continue` 挡掉了这种情况，这里补上同样的判断。
+   */
+  let autoTraceLastEngineTs = 0
 
   function finishAutoLog(pid) {
     const t = autoTrack.get(pid)
@@ -831,7 +948,7 @@ function applyInner(ctx, rawConfig) {
 
   /**
    * 记一条告警。
-   * @param {string} kind 'log-size-file' | 'write-failed'
+   * @param {string} kind 'log-size-file' | 'el-p99'
    * @param {string} message 给人看的一句话
    * @param {object} detail 结构化细节（进 alerts.jsonl）
    */
@@ -914,6 +1031,11 @@ function applyInner(ctx, rawConfig) {
     }
   }
 
+  /** 自动日志的「结算」：超单段时长、或连续低于阈值够久，就收尾落盘。与快照新旧无关，必须无条件跑。 */
+  function settleAutoTrack(now) {
+    for (const pid of pidsToSettle(autoTrack, now, cfg)) finishAutoLog(pid)
+  }
+
   /** 每个采样 tick 调一次：判定阈值、维护自动记录、处理互斥。 */
   function autoTraceTick() {
     if (!cfg.autoLogEnabled) return
@@ -922,21 +1044,38 @@ function applyInner(ctx, rawConfig) {
       return
     }
     let j = null
+    const now = Date.now()
     try {
       const st = fs.statSync(SNAPSHOT_FILE)
-      if (Date.now() - st.mtimeMs > PROCS_STALE_MS) return
-      j = JSON.parse(fs.readFileSync(SNAPSHOT_FILE, 'utf8'))
-    } catch (error) {
+      /**
+       * P1-4 修正（2026-12-01）：这里原来在快照偏旧时直接 `return`，把**结算**也一起跳过了。
+       * 后果：引擎一挂，正在记的那一段永远收不了尾，数据全留在内存里（重启即丢），
+       * 而"引擎挂了"恰恰是最该把已有数据写下来的时刻。
+       * 结算看的是墙钟（超时 / 连续低于阈值），与引擎刷不刷新无关 ⇒ 先结算，再决定要不要采。
+       */
+      if (now - st.mtimeMs <= PROCS_STALE_MS) j = JSON.parse(fs.readFileSync(SNAPSHOT_FILE, 'utf8'))
+    } catch (error) { /* 没有快照：不采样，但结算照做 */ }
+    if (j === null) {
+      settleAutoTrack(now)
       return
     }
     const list = Array.isArray(j.list) ? j.list : []
-    const now = Date.now()
+    /**
+     * 引擎这一轮到底刷新了没有：j.ts 是引擎的序号（GetTickCount 毫秒），它没变就是同一批数据。
+     * 不刷新时**不再记行**，但下面的"结算"照做 —— 结算看的是墙钟（超时 / 连续低于阈值），
+     * 与引擎是否刷新无关；把它一起跳过会让一段时间没新快照的段永远收不了尾。
+     */
+    const engineTs = Number(j.ts) || 0
+    const fresh = engineTs === 0 || engineTs !== autoTraceLastEngineTs
+    if (fresh) autoTraceLastEngineTs = engineTs
     for (const p of list) {
       // ① 已被指定写入占用 → 不重复记；之前若在自动记，立刻收尾让位
       if (manualTargets.has(p.pid)) {
         if (autoTrack.has(p.pid)) finishAutoLog(p.pid)
         continue
       }
+      // ② 引擎没刷新：数据与上一轮逐字节相同，再 push 一行就是重复采样行
+      if (!fresh) continue
       const cpu = Number(p.cpu) || 0
       const wsKb = Number(p.ws) || 0
       const cpuOver = cpu >= cfg.autoLogCpuPct
@@ -963,13 +1102,7 @@ function applyInner(ctx, rawConfig) {
       })
     }
     // ② 结算：超单段时长，或连续低于阈值够久
-    for (const [pid, t] of autoTrack) {
-      const lifeMs = now - t.startTs
-      const idleMs = now - t.lastAbove
-      if (lifeMs >= cfg.autoLogDurationSec * 1000 || idleMs >= cfg.autoLogHoldSec * 1000) {
-        finishAutoLog(pid)
-      }
-    }
+    settleAutoTrack(now)
   }
 
   /** tmp 下超期日志清理（默认 7 天）。 */
@@ -1012,6 +1145,7 @@ function applyInner(ctx, rawConfig) {
     const timer = setInterval(() => {
       try {
         autoTraceTick() // 阈值判定 + 自动日志（与手动 trace 互斥）
+        engineWatchdog() // 引擎活着没：10s 记状态，30s 未恢复且是本插件起的就拉一次
         const point = collector.sample()
         point.toolTotal = agg.toolTotal
         agg.pushSeries(point)
@@ -1075,15 +1209,20 @@ function applyInner(ctx, rawConfig) {
 
   // ---------- 3. 事件归因 ----------
   /**
-   * 事件结构探针（2026-11-29 加）：只留最近 10 条 tool/call|tool/result 的关键字段，
+   * 事件结构探针（2026-11-29 加）：只留**最近** 10 条 tool/call|tool/result 的关键字段，
    * 经 `/perf/diag` 暴露。用途是定位「事件计数在涨、但 toolTotal 不涨」这类配对失败 ——
    * 换宿主版本时它就是第一现场，所以定位完也留着。
+   *
+   * ⚠️ 2026-12-01 修正（P1-5）：这里原来是 `if (eventProbe.length < 10) push`，
+   * 满 10 条之后再也不写、也从不 shift —— 于是 diag 里的「最近 10 条」永远是插件**加载时**
+   * 的头 10 条（实测一直是早期的 seq 639~699）。对一个"第一现场"探针来说这等于失效：
+   * 出事那一刻的事件永远进不来。改成真正的环形：push 后超 10 就 shift。
    */
   const eventProbe = []
   const offEvent = ctx.on('session/event', (session, event) => {
     try {
       const id = session && typeof session.id === 'string' ? session.id : 'unknown'
-      if (eventProbe.length < 10 && event && typeof event.type === 'string'
+      if (event && typeof event.type === 'string'
         && (event.type === 'tool/call' || event.type === 'tool/result')) {
         const d = event.data !== null && typeof event.data === 'object' ? event.data : null
         const src = d && d.message && d.message.source !== null && typeof d.message.source === 'object'
@@ -1101,6 +1240,7 @@ function applyInner(ctx, rawConfig) {
           tools: agg.tools.size,
           total: agg.toolTotal,
         })
+        if (eventProbe.length > 10) eventProbe.shift()
       }
       agg.onEvent(id, event)
     } catch (error) {
@@ -1240,6 +1380,106 @@ function ensureGpuCounterPath() {
   }
 
 
+  /**
+   * 引擎存活探测（P1-4，2026-12-01）。
+   *
+   * 为什么加：实测杀掉引擎之后 18.7 秒系统毫无反应 —— `perf_procs` 继续返回同一份旧快照，
+   * 面板上的温度/GPU 一直显示最后一个值，没人会想到"是引擎挂了"。没有这一层，
+   * 常驻采样这个功能在故障时是**静默说谎**。
+   *
+   * 判定本身在 `lib/engine-health.js` 的 `stepEngineHealth()`（纯函数，selftest 直接喂状态跑），
+   * 这里只负责三件有副作用的事：打印、调 ensureEngine、记账。
+   */
+  let engineHealth = createEngineHealth()
+
+  /** 引擎自身的资源占用（从它自己写的快照里找 perfcore.exe 那行），30 秒缓存，避免每 tick 解析两份 JSON。 */
+  let engineSelfCache = { at: 0, value: null }
+  function engineSelfMetrics() {
+    const now = Date.now()
+    if (now - engineSelfCache.at < 30000) return engineSelfCache.value
+    engineSelfCache = { at: now, value: null }
+    try {
+      const j = JSON.parse(fs.readFileSync(SNAPSHOT_FILE, 'utf8'))
+      const list = Array.isArray(j.list) ? j.list : []
+      const me = list.find((p) => String((p && p.name) || '').toLowerCase() === 'perfcore.exe')
+      if (me !== undefined) {
+        engineSelfCache.value = { wsMb: Math.round((Number(me.ws) || 0) / 1024), handles: Number(me.h) || 0 }
+      }
+    } catch (error) { /* 没有快照 */ }
+    return engineSelfCache.value
+  }
+
+  function engineWatchdog() {
+    const now = Date.now()
+    const self = engineSelfMetrics() || {}
+    const step = stepEngineHealth(engineHealth, {
+      ageMs: engineAgeMs(),
+      now,
+      uptimeMs: now - startedAt,
+      residentOwned,
+      engineWsMb: self.wsMb,
+      engineHandles: self.handles,
+    })
+    engineHealth = step.state
+    if (step.action === 'recovered') {
+      console.log('[perf] 引擎已恢复（中断 ' + step.outageSec + 's）')
+      return
+    }
+    if (step.action === 'stale' && step.first === true) {
+      console.warn('[perf] 引擎疑似已退出：' + step.reason
+        + '（进程级/温度/GPU 会停在旧值；连续 ' + Math.round(ENGINE_RESTART_AFTER_MS / 1000) + 's 未恢复则尝试重启）')
+      return
+    }
+    if (step.action === 'restart' || step.action === 'recycle') {
+      const isRecycle = step.action === 'recycle'
+      /**
+       * 引擎"活着但不写快照"（卡死）是最常见的故障形态：进程还在、`exitCode === null`，
+       * 于是 `ensureEngine()` 会一路返回 `reused` —— watchdog 每 30s 白转一次、永远不自愈。
+       * 所以这里先杀掉自己的那个实例再拉；手动跑的实例（residentOwned=false）不会走到这个分支。
+       * `recycle` 是同一个动作的另一个理由：引擎资源越线（见 lib/engine-health.js 的红线）。
+       */
+      if (residentEngine !== null && residentEngine.exitCode === null) {
+        try { residentEngine.kill() } catch (error) { /* 忽略：杀不掉就走 spawn 失败路径 */ }
+        residentEngine = null
+      }
+      const r = ensureEngine()
+      // 只有真起来才算 restarts；reused/backoff 是"没动手"，失败才是失败 —— 三类别混在一起
+      if (r === 'spawned') {
+        engineHealth.restarts += 1
+        if (isRecycle) engineHealth.recycleCount += 1
+      } else if (r === 'reused') engineHealth.reusedSkips += 1
+      else if (r === 'backoff') engineHealth.backoffSkips += 1
+      else engineHealth.spawnFailures += 1
+      console.warn('[perf] 引擎 watchdog ' + (isRecycle ? '回收（' + step.reason + '）' : '重启尝试') + ' → ' + r
+        + '（成功 ' + engineHealth.restarts + ' / 回收 ' + engineHealth.recycleCount + ' / 失败 ' + engineHealth.spawnFailures
+        + ' / 跳过 reused ' + engineHealth.reusedSkips + '·backoff ' + engineHealth.backoffSkips + '）')
+    }
+  }
+
+  /**
+   * WinRing0 服务清理（P0-4，2026-12-01）。
+   *
+   * 为什么要在退出时做：LHM 以管理员运行时会把 `perfcore.sys` 注册成内核服务（`R0perfcore`），
+   * 进程退出**不会**自动卸载 —— 注册表里永远留一个僵尸服务项，用户以为没卸干净。
+   * 只在本次会话确实起过引擎（residentOwned）时才清：没起过引擎，库根本没加载，
+   * 同名服务不可能是本插件装的，不能去动别人的。
+   */
+  function cleanupWinRing0Once(why) {
+    if (ring0Cleanup.attempted) return
+    if (!residentOwned) return
+    ring0Cleanup.attempted = true
+    try {
+      const r = cleanupWinRing0()
+      ring0Cleanup.result = r
+      const text = describeCleanup(r)
+      if (text !== '') console.log('[perf] WinRing0 清理（' + why + '）：' + text)
+    } catch (error) {
+      ring0Cleanup.result = { error: String(error && error.message ? error.message : error) }
+    }
+  }
+  // 兜底：DSH 退出时 effect disposer 不一定跑，退出钩子只做同步调用
+  process.on('exit', () => { try { cleanupWinRing0Once('宿主退出') } catch (error) { /* 退出钩子不抛 */ } })
+
   // 插件加载 1.5 秒后起引擎（避开 DSH 自己的启动高峰）
   ctx.effect(() => {
     const boot = setTimeout(() => {
@@ -1254,6 +1494,8 @@ function ensureGpuCounterPath() {
         }
         try { fs.unlinkSync(RESIDENT_FLAG) } catch (error) { /* 忽略 */ }
         residentEngine = null
+        // 先清 WinRing0 服务再放掉 residentOwned（cleanupWinRing0Once 用它判断"是不是我们起的引擎"）
+        cleanupWinRing0Once('插件卸载')
         residentOwned = false
       }
     }
@@ -1430,6 +1672,20 @@ function ensureGpuCounterPath() {
   }
 
 
+  /**
+   * 读 `tmp\sample-interval-ms.txt` 里的**当前**采样间隔（也就是常驻引擎正在用的节奏）。
+   * 读不到 / 内容坏了返回 null —— 调用方按 cfg.engineIntervalMs 兜底，
+   * 因为那才是没有任何人干预时引擎该有的节奏。
+   */
+  function readIntervalMsFile() {
+    try {
+      const n = Number(String(fs.readFileSync(INTERVAL_FILE, 'utf8')).trim())
+      return Number.isFinite(n) && n > 0 ? n : null
+    } catch (error) {
+      return null
+    }
+  }
+
   async function traceProcess(args) {
     const a = args || {}
     const match = String(a.match || '').trim()
@@ -1467,14 +1723,56 @@ function ensureGpuCounterPath() {
         if (engineAgeMs() >= 0 && engineAgeMs() <= 2000) break
       }
     }
-    // 采样间隔由常驻引擎的 cfg 决定；若调用方要求更密，临时把 interval.txt 调小（下轮生效）
-    if (intervalMs < cfg.engineIntervalMs) {
-      try { fs.writeFileSync(INTERVAL_FILE, String(intervalMs), 'utf8') } catch (error) { /* 忽略 */ }
-      // 引擎是下一轮才可能读到这个文件；先让出一点时间，别把开头几秒浪费在"读到同一个 ts"上
-      await new Promise((r) => setTimeout(r, Math.min(1500, cfg.engineIntervalMs + 250)))
-    }
 
-    // ② 采样
+    /**
+     * ② 采样间隔的「借用 → 归还」（P0-5）。
+     *
+     * 为什么必须归还：`sample-interval-ms.txt` 是**常驻引擎**的节奏开关，不是这一次 trace 的私有参数。
+     * 早期只想着"调小一点换密度"，跑完不写回 —— 结果一次 intervalMs=250 的 trace 把常驻采样
+     * **永久**钉在 250ms（实测事故：事后得手工把文件改回 500），引擎自耗翻倍、快照密度全变。
+     * 所以：进采样前先把旧值读出来，无论正常结束还是中途抛异常（筛不到进程、写盘失败、读到半个 JSON），
+     * 都由 finally 写回；旧值文件本来不存在就写回 cfg.engineIntervalMs —— 那才是没人干预时的默认节奏。
+     */
+    const intervalBefore = readIntervalMsFile()
+    let intervalBorrowed = false
+    try {
+      if (intervalMs < cfg.engineIntervalMs) {
+        try {
+          fs.writeFileSync(INTERVAL_FILE, String(intervalMs), 'utf8')
+          intervalBorrowed = true
+        } catch (error) {
+          // 写不进去就按引擎现有节奏采（点数会少，但不是错误，别把整次 trace 搭进去）
+        }
+        if (intervalBorrowed) {
+          // 引擎是下一轮才可能读到这个文件；先让出一点时间，别把开头几秒浪费在"读到同一个 ts"上
+          await new Promise((r) => setTimeout(r, Math.min(1500, cfg.engineIntervalMs + 250)))
+        }
+      }
+      return await traceCollect(a, match, durationSec, intervalMs, format)
+    } finally {
+      if (intervalBorrowed) {
+        const back = intervalBefore !== null ? intervalBefore : cfg.engineIntervalMs
+        try {
+          fs.writeFileSync(INTERVAL_FILE, String(back), 'utf8')
+        } catch (error) {
+          // 还回去失败：噪音必须说出来，否则下一次 trace 会以为"引擎本来就是这么密"
+          console.error('[perf] 采样间隔没写回，引擎节奏停在 ' + intervalMs + 'ms：'
+            + String(error && error.message ? error.message : error))
+        }
+      }
+      // 互斥登记同样要在异常路径上撤掉，否则自动日志对这些 pid 一直让位（15 分钟兜底太难过）
+      clearTimeout(releaseTimer)
+      for (const pid of myTargets) manualTargets.delete(pid)
+    }
+  }
+
+  /**
+   * trace 的「取样 → 分组 → 落盘」本体。
+   * 单独拆出来的理由只有一个：借出去的采样间隔必须在 traceProcess 的 finally 里还，
+   * 而 finally 只能罩住本函数**整个**调用（包括 6 秒筛不到目标的提前 return）。
+   */
+  async function traceCollect(a, match, durationSec, intervalMs, format) {
+    // ③ 采样
     const samples = []
     /** 引擎 ts 的变化序列：用来算"引擎实际多久写一次"，而不是我们请求的间隔 */
     const ticks = []
@@ -1514,11 +1812,8 @@ function ensureGpuCounterPath() {
       if (samples.length === 0 && Date.now() - t0 > 6000) break // 6 秒还没匹配到就别耗着
     }
 
-    // ③ 引擎不收（常驻由插件生命周期管；用户 2026-11-27 定：反正不吃性能）
-    //    但互斥登记要撤掉，自动日志才能重新接管这些进程
-    clearTimeout(releaseTimer)
-    for (const pid of myTargets) manualTargets.delete(pid)
-
+    // ④ 引擎不收（常驻由插件生命周期管；用户 2026-11-27 定：反正不吃性能）
+    //    互斥登记的撤销在 traceProcess 的 finally 里 —— 异常路径也要撤
     if (samples.length === 0) {
       return {
         ok: false,
@@ -1528,7 +1823,7 @@ function ensureGpuCounterPath() {
       }
     }
 
-    // ④ 按 pid 分组统计
+    // ⑤ 按 pid 分组统计
     const byPid = new Map()
     for (const s of samples) {
       if (!byPid.has(s.pid)) byPid.set(s.pid, [])
@@ -1560,14 +1855,24 @@ function ensureGpuCounterPath() {
     }
     stats.sort((x, y) => y.cpuAvg - x.cpuAvg)
 
-    // ⑤ 落盘
+    // ⑥ 落盘
     // label = 实验名（"方案A / 8bit量化 / 冷启动" 之类），写进文件名与 meta 头，
     // 这样同一场景的不同方案天然排在一起，perf_compare 能按 label 前缀捞。
     const label = typeof a.label === 'string' && a.label.trim() !== '' ? a.label.trim().replace(/[^\w.一-龥\-]+/g, '_') : ''
     const base = stats[0].name.replace(/[^\w.\-]+/g, '_')
-    const file = typeof a.out === 'string' && a.out.trim() !== ''
-      ? (a.out.indexOf(':') > 0 || a.out.indexOf('\\') >= 0 ? a.out : LOGS_MANUAL_DIR + '\\' + a.out)
-      : LOGS_MANUAL_DIR + '\\' + (label !== '' ? label + '-' + fileStamp(Date.now()) : base + '-' + fileStamp(Date.now())) + '.' + format
+    /**
+     * 路径沙箱（2026-12-01 安全验收）：trace 落盘与 compare 读盘都只许碰 tmp\logs-manual。
+     * 原来 `out=E:\x.csv`、`files:["C:\\Windows\\win.ini"]` 都能用 —— 等于把一个 HTTP 端点的
+     * 写路径和一个"文件是否可读"的探针交给了调用方，实测能把 ui\panel.html 覆成 CSV 垃圾。
+     */
+    const outName = typeof a.out === 'string' ? a.out.trim() : ''
+    let file
+    if (outName === '') {
+      file = path.join(LOGS_MANUAL_DIR, (label !== '' ? label + '-' + fileStamp(Date.now()) : base + '-' + fileStamp(Date.now())) + '.' + format)
+    } else {
+      file = /[\\/:]/.test(outName) ? path.resolve(outName) : path.join(LOGS_MANUAL_DIR, outName)
+      if (!insideLogsManual(file)) throw new Error('out 只能写到 ' + LOGS_MANUAL_DIR + ' 里（收到：' + outName + '）')
+    }
     const lines = []
     const rangeText = new Date(t0).toISOString() + ' ~ ' + new Date(Date.now()).toISOString()
     if (format === 'csv') {
@@ -1625,14 +1930,36 @@ function ensureGpuCounterPath() {
   /** 单份 trace 的统计（与分析口径一致，供 compare 用）。 */
 
   /** files / labels → 实际文件路径（label 按「前缀 + 最近修改」捞）。 */
+  /**
+   * trace 文件是否落在 tmp\logs-manual 里（路径沙箱的唯一判定）。
+   * 只有当目标就是该目录下的普通文件时才为真；`..` 穿越、绝对路径外逃、目录本身都算假。
+   */
+  function insideLogsManual(p) {
+    let base = path.resolve(LOGS_MANUAL_DIR)
+    try { base = fs.realpathSync(base) } catch (error) { /* 目录还没建：按解析路径比 */ }
+    const target = path.resolve(String(p || ''))
+    const rel = path.relative(base, target)
+    return rel !== '' && rel !== '.' && !rel.startsWith('..') && !path.isAbsolute(rel)
+  }
+
   function resolveTraceFiles(list) {
     const out = []
     for (const item of list) {
       const s = String(item || '')
       if (s === '') continue
-      if (s.indexOf(':') > 0) { out.push(s); continue }
+      if (s.indexOf(':') > 0) {
+        // 绝对路径：只接受 logs-manual 里的（原来直接 push，等于任意文件读取探针）
+        if (insideLogsManual(s)) out.push(path.resolve(s))
+        continue
+      }
       const direct = LOGS_MANUAL_DIR + '\\' + s
-      if (fs.existsSync(direct)) { out.push(direct); continue }
+      /**
+       * 相对分支同样要过沙箱：`files: ["..\\..\\package.json"]` 拼出来的路径在目录之外，
+       * 原来 `fs.existsSync(direct)` 一命中就直接 push —— 于是 `..\` 穿越能读同盘任意文件
+       * （2026-12-01 复验实测：绝对路径已拦、相对路径仍能打开 E:\…\tmp\logs-manual\..\..\package.json）。
+       */
+      if (!insideLogsManual(direct)) continue
+      if (fs.existsSync(direct)) { out.push(path.resolve(direct)); continue }
       let best = null
       let bestM = 0
       try {
@@ -1642,7 +1969,7 @@ function ensureGpuCounterPath() {
             if (m > bestM) { best = LOGS_MANUAL_DIR + '\\' + f; bestM = m }
           }
         }
-      } catch (error) { /* traces 目录还没有 */ }
+      } catch (error) { /* logs-manual 目录还没有 */ }
       if (best !== null) out.push(best)
     }
     return out
@@ -1661,7 +1988,7 @@ function ensureGpuCounterPath() {
         : (Array.isArray(a.items) ? a.items : []))
     if (list.length < 2) throw new Error('需要至少两份 trace（files / labels 数组），才能对比')
     const files = resolveTraceFiles(list)
-    if (files.length < 2) throw new Error('按给定的名字只找到 ' + files.length + ' 份 trace，检查 traces 目录：' + LOGS_MANUAL_DIR)
+    if (files.length < 2) throw new Error('按给定的名字只找到 ' + files.length + ' 份 trace，检查 logs-manual 目录：' + LOGS_MANUAL_DIR)
     const items = []
     for (const f of files) {
       let rows = []
@@ -1866,6 +2193,59 @@ function ensureGpuCounterPath() {
   }
 
   // ---------- 4e. 更新通道：实现提到模块顶层（scripts/check-update.mjs 要直接调用同一份代码）----------
+  /**
+   * 日志检索面：**自动日志 + 手动 trace**（P1-7）。
+   *
+   * 为什么必须合起来查：`tmp\logs-auto`（阈值触发）与 `tmp\logs-manual`（`perf_trace` 指定写入）
+   * 是同一种 CSV、同样 9 列，区别只有"谁触发的"。以前只查 logs-auto，于是最常见的复盘问题
+   * ——「那次手动 trace 里内存到底怎么涨的」—— 用 `perf_logs` 永远查不到，得自己去翻文件。
+   * logstore.queryLogs 现在接受目录数组，按 mtime 全局排序后再截 maxFiles，混查不会丢新文件。
+   */
+  function queryLogsAll(args) {
+    return queryLogs([LOGS_AUTO_DIR, LOGS_MANUAL_DIR], args || {})
+  }
+
+  // ---------- 4f. 端点防护：loopback 限定 + 写端点同源校验 ----------
+  /**
+   * 为什么必须有这一层（P0-3）：/perf/* 早期对任何请求无条件响应，于是一个外部网页只要写
+   *   <img src="http://127.0.0.1:<port>/perf/reset">
+   * 就能把统计清零；换成 /perf/autolog?on=true 会开始写盘，/perf/trace 会拉起引擎并持续写 CSV。
+   * 这些端点本来只该给「本机的页面 / 本机的脚本 / agent 工具」用，所以两道闸：
+   *   ① loopback：socket 远端必须是 127.0.0.1 / ::1（宿主若被人用 --host 0.0.0.0 暴露到局域网，这一层立刻生效）
+   *   ② 写端点同源：Sec-Fetch-Site 自报 cross-site 直接拒；没有 Sec-Fetch-* 的老浏览器退回 Origin/Referer 与 Host 比对
+   * 纯脚本（curl / diagnose.ps1 / agent 自己）不带 Sec-Fetch-*、也不带 Origin，按本机放行——这是刻意的，
+   * 否则 README 里每条 curl 示例都要先拿 token。
+   */
+  /**
+   * 拒绝记账：**只记固定枚举**，不把请求头原文拼进对象键。
+   * 为什么（2026-12-01 验收）：原来键是 `'origin-mismatch:' + headerOriginHost(origin)`，
+   * 也就是任意客户端都能用无限变化的 Origin/Referer 往 `httpGuard.denied` 里注水 ——
+   * 内存无限涨、`/perf/diag` 响应体同步膨胀，而本插件恰好在查"内存涨没涨"，
+   * 这种自伤会把人带偏。原文只留最近 5 条（环形），够定位就够。
+   */
+  function denyKind(reason) {
+    const raw = String(reason || '')
+    if (raw.startsWith('not-loopback')) return 'not-loopback'
+    if (raw === 'write-guard:cross-site' || raw.endsWith(':cross-site')) return 'cross-site'
+    if (raw.endsWith(':same-site')) return 'same-site'
+    if (raw.indexOf('untrusted-host') >= 0) return 'untrusted-host'
+    if (raw.indexOf('unexpected-fetch-site') >= 0) return 'fetch-site'
+    if (raw.indexOf('origin-') >= 0) return 'origin'
+    if (raw.indexOf('referer-') >= 0) return 'referer'
+    return 'other'
+  }
+
+  function noteDenied(reason) {
+    httpGuard.deniedTotal += 1
+    const kind = denyKind(reason)
+    httpGuard.denied[kind] = (httpGuard.denied[kind] || 0) + 1
+    httpGuard.recent.push({ at: new Date().toISOString(), kind, reason: String(reason || '').slice(0, 120) })
+    if (httpGuard.recent.length > 5) httpGuard.recent.shift()
+  }
+
+  // 判定函数本体在 lib/http-guard.js（纯函数，selftest 直接跑正例/负例）；
+  // 这里只保留记账状态 httpGuard，供 /perf/diag 的 security 段读取。
+
   // ---------- 5. HTTP：POST /perf/<endpoint> ----------
   // 与 dsh-op-log 同一套 webServer 前缀路由写法（0.1.5-rc.3 起 connection.rpc 静默失效，别再用那条路）。
   // 回包同时支持两种消费者：
@@ -1889,7 +2269,7 @@ function ensureGpuCounterPath() {
           return { ok: true, value: await checkUpdate(args) }
         }
         case 'autolog': return { ok: true, value: autoLogSwitch({ ...(args || {}), withCount: true }) }
-        case 'logs': return { ok: true, value: queryLogs(LOGS_AUTO_DIR, args || {}) }
+        case 'logs': return { ok: true, value: queryLogsAll(args) }
         case 'alerts': return { ok: true, value: { ok: true, count: alerts.length, list: alerts.slice(-((args || {}).limit || 50)) } }
         case 'procs': return { ok: true, value: await procsSnapshot(args) }
         case 'trace': return { ok: true, value: await traceProcess(args) }
@@ -1908,7 +2288,7 @@ function ensureGpuCounterPath() {
           tools: [...agg.tools.keys()],
           eventCounts: Object.fromEntries(agg.eventCounts),
         } }
-        default: return { ok: false, error: { code: 'BAD_ENDPOINT', message: '未知端点：' + String(endpoint) + '（可用 snapshot/series/turns/slow/marks/mark/procs/trace/compare/self/reset/debug/update）' } }
+        default: return { ok: false, error: { code: 'BAD_ENDPOINT', message: '未知端点：' + String(endpoint) + '（可用 snapshot/series/turns/slow/procs/trace/compare/marks/mark/logs/alerts/autolog/self/reset/debug/update/diag）' } }
       }
     }
 
@@ -1931,6 +2311,13 @@ function ensureGpuCounterPath() {
             'content-type': 'text/html; charset=utf-8',
             'content-length': String(buf.byteLength),
             'cache-control': 'no-store',
+            /**
+             * 面板自身不写数据，但它加载后会自己调 `procs`（快照过期就 spawn 引擎）与 `diag`（写诊断报告）。
+             * 被外部页面 iframe 嵌进来，等于替别人触发这两个副作用端点 —— 所以禁止被嵌、限制来源。
+             * 脚本与样式是页面内联的，所以保留 'unsafe-inline'（这里防的是"谁嵌我"，不是"我执行什么"）。
+             */
+            'x-frame-options': 'DENY',
+            'content-security-policy': "frame-ancestors 'none'; default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:",
           })
           res.end(buf)
         }
@@ -1944,6 +2331,22 @@ function ensureGpuCounterPath() {
         }
         const url = new URL(req.url === undefined ? '/perf' : req.url, 'http://localhost')
         const endpoint = url.pathname.slice('/perf'.length).replace(/^\/+/, '')
+
+        // 两道闸（实现在 lib/http-guard.js）：① 只服务本机 ② 写端点必须同源。
+        const gate = guardRequest(req, endpoint)
+        if (!gate.ok) {
+          noteDenied(gate.reason)
+          json(gate.status, {
+            error: {
+              code: gate.code,
+              message: gate.code === 'NOT_LOOPBACK'
+                ? '/perf/* 只接受 127.0.0.1 / ::1 的请求'
+                : '写端点 ' + endpoint + ' 只接受同源请求（拒绝原因：' + gate.reason + '）。本机脚本用 GET/POST 均可；浏览器页面必须来自 /perf/panel 同源。',
+            },
+          })
+          return
+        }
+        httpGuard.allowed += 1
 
         // GET/HEAD：自托管面板页 + 只读查询（浏览器 / curl 直接能用，不必写 POST 信封）
         if (req.method === 'GET' || req.method === 'HEAD') {
@@ -2155,7 +2558,7 @@ function ensureGpuCounterPath() {
             durationSec: { type: 'number', description: '采样时长秒（默认 10，范围 2~120）' },
             intervalMs: { type: 'number', description: '采样间隔毫秒（默认 250，范围 100~2000）' },
             format: { type: 'string', enum: ['csv', 'jsonl'], description: '输出格式（默认 csv）' },
-            out: { type: 'string', description: '输出文件名（相对 traces 目录）或绝对路径；不填自动按 label/进程名-时间戳' },
+            out: { type: 'string', description: '输出文件名（相对 logs-manual 目录）或绝对路径；不填自动按 label/进程名-时间戳' },
             label: { type: 'string', description: '实验名（如「方案A-8bit」「方案B-fp16」「冷启动」）。会写进文件名前缀与 meta 头，供 perf_compare 按前缀捞。' },
           },
           required: ['match'],
@@ -2241,7 +2644,7 @@ function ensureGpuCounterPath() {
       },
       {
         name: 'perf_logs',
-        description: '【何时用】要查「某个时间段到底谁在吃资源」、复盘某次卡顿/渲染/编译/安装期间的进程表现时用。按时间窗检索自动日志（tmp/logs-auto，同一天同一进程一个文件、每行带 ts/iso），返回按 pid 聚合的 cpu 均值/p95/峰值、工作集首末与增长、样本数与覆盖文件数，再附时间窗内的原始行。比 grep 几千个 csv 快得多，也不用 agent 自己算时间戳。since/until 接受 ISO 时间或相对量（-30m / -2h / -90s），不给 since 就默认最近 1 小时。',
+        description: '【何时用】要查「某个时间段到底谁在吃资源」、复盘某次卡顿/渲染/编译/安装期间的进程表现时用。按时间窗检索本地 CSV（tmp/logs-auto 自动日志 + tmp/logs-manual 手动 trace，两者同格式，一起查并合并排序；同一天同一进程一个文件、每行带 ts/iso），返回按 pid 聚合的 cpu 均值/p95/峰值、工作集首末与增长、样本数与覆盖文件数，再附时间窗内的原始行。比 grep 几千个 csv 快得多，也不用 agent 自己算时间戳。since/until 接受 ISO 时间或相对量（-30m / -2h / -90s），不给 since 就默认最近 1 小时。',
         parameters: {
           type: 'object',
           properties: {
@@ -2257,7 +2660,7 @@ function ensureGpuCounterPath() {
         },
         async execute(args) {
           const a = args || {}
-          const r = queryLogs(LOGS_AUTO_DIR, a)
+          const r = queryLogsAll(a)
           if (!r.ok) throw new Error(r.error)
           const lines = []
           lines.push('时间窗：' + r.window.sinceText + ' ~ ' + r.window.untilText)
@@ -2290,7 +2693,7 @@ function ensureGpuCounterPath() {
       },
       {
         name: 'perf_alerts',
-        description: '【何时用】要确认「有没有出过告警」（日志文件过大、目录过大、写盘失败）、或定时巡检时用。读插件自己记的告警（内存环 + tmp/alerts.jsonl），可选按时间过滤或清空。告警只报警、不停止书写——看到告警说明该清日志或调阈值，采样本身没停。',
+        description: '【何时用】要确认「有没有出过告警」（日志文件超过阈值、事件循环 p99 超阈值）、或定时巡检时用。读插件自己记的告警（内存环 + tmp/alerts.jsonl），可选按时间过滤或清空。告警只报警、不停止书写——看到告警说明该清日志或调阈值，采样本身没停。',
         parameters: {
           type: 'object',
           properties: {
@@ -2370,7 +2773,12 @@ function ensureGpuCounterPath() {
 
   // 启动 5 秒后写一份给人看的诊断报告（此时 service 注入已定型）
   const reportTimer = setTimeout(() => {
-    try { writeDiagnoseReport(diagReport(), true) } catch (error) { /* 报告不能成为故障源 */ }
+    try {
+      // 引擎 1.5 秒起、约 1.2 秒一轮，5 秒时快照已经能判"当前有没有 Ring0 权限"了 —— 再探一次，
+      // 这样 reportLines 第四节（降级项）里不会漏掉"CPU 功耗不可读"这条（P1-8）
+      probeGaps()
+      writeDiagnoseReport(diagReport(), true)
+    } catch (error) { /* 报告不能成为故障源 */ }
   }, 5000)
   if (typeof reportTimer.unref === 'function') reportTimer.unref()
 }

@@ -105,6 +105,17 @@ check('README 的端点表覆盖代码里全部 case',
   uncovered.length === 0,
   '未覆盖: ' + (uncovered.join(', ') || '无'))
 
+// 端点分类必须与代码里的守卫名单一致：README 那句「有副作用的端点（…）」是使用者唯一的依据，
+// 它和 lib/http-guard.js 的 WRITE_ENDPOINTS 漂移了，就会出现「文档说只读、实际要过同源闸」这种错。
+const guardSrc = fs.readFileSync(path.join(ROOT, 'lib', 'http-guard.js'), 'utf8')
+const mWriteSet = /export const WRITE_ENDPOINTS = new Set\(\[([^\]]*)\]\)/.exec(guardSrc)
+const codeWrite = mWriteSet === null ? [] : [...mWriteSet[1].matchAll(/'([a-z-]+)'/g)].map((m) => m[1]).sort()
+const mReadmeSide = /有副作用的端点（([^）]*)）/.exec(readme)
+const docWrite = mReadmeSide === null ? [] : [...mReadmeSide[1].matchAll(/`([a-z-]+)`/g)].map((m) => m[1]).sort()
+check('README 的副作用端点清单 === lib/http-guard.js 的 WRITE_ENDPOINTS',
+  codeWrite.length > 0 && docWrite.join(',') === codeWrite.join(','),
+  'doc=' + (docWrite.join(',') || '未声明') + ' code=' + codeWrite.join(','))
+
 // ---------- 5. 不该出现在使用者文档里的东西 ----------
 console.log('== 叙事与人称 ==')
 const banned = [

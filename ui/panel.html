@@ -117,6 +117,7 @@
 <footer>
   <span>端点：<code>GET|POST /perf/snapshot</code> <code>/perf/procs</code> <code>/perf/series</code> <code>/perf/turns</code> <code>/perf/slow</code> <code>/perf/logs</code> <code>/perf/alerts</code> <code>/perf/update</code> <code>/perf/diag</code></span>
   <span>本页由插件自己托管（webServer），不依赖 DSH 前端模块系统 —— 版本适配面只剩 tools + webServer。</span>
+  <span id="render-err"></span>
 </footer>
 
 <script>
@@ -135,6 +136,21 @@ function bytes(kb) {
   return v >= 1048576 ? (v / 1048576).toFixed(1) + ' GB'
     : v >= 1024 ? (v / 1024).toFixed(1) + ' MB' : v + ' KB';
 }
+/**
+ * HTML 转义（2026-12-01 安全验收）。
+ * 面板全用 innerHTML 拼字符串，历史上只有 11 处 textContent、12 处 innerHTML —— 一旦哪个
+ * 可控字符串（工具名 / 会话 id / 进程名 / 告警文本）进了单元格就是存储型 XSS，
+ * 而 /perf/panel 与 DSH 主界面**同源**，XSS 等于能操作宿主前端。
+ * 现在所有动态值都过 esc()，静态标签仍走 innerHTML。
+ */
+function esc(s) {
+  return String(s === null || s === undefined ? '' : s)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
 async function api(ep, params) {
   const u = new URL(BASE + ep, location.origin);
   for (const [k, v] of Object.entries(params || {})) if (v !== undefined && v !== '') u.searchParams.set(k, v);
@@ -148,12 +164,13 @@ function table(el, cols, rows, opts) {
   const thead = el.querySelector('thead');
   const tbody = el.querySelector('tbody');
   thead.innerHTML = '<tr>' + cols.map((c) =>
-    '<th data-k="' + c.k + '"' + (c.sort ? '' : ' style="cursor:default"') + '>' + c.t + '</th>').join('') + '</tr>';
+    '<th data-k="' + esc(c.k) + '"' + (c.sort ? '' : ' style="cursor:default"') + '>' + esc(c.t) + '</th>').join('') + '</tr>';
   if (!rows.length) {
-    tbody.innerHTML = '<tr><td colspan="' + cols.length + '" class="empty">' + ((opts && opts.empty) || '暂无数据') + '</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="' + cols.length + '" class="empty">' + esc((opts && opts.empty) || '暂无数据') + '</td></tr>';
   } else {
     tbody.innerHTML = rows.map((r) => '<tr>' + cols.map((c) => {
-      const v = c.f ? c.f(r) : (r[c.k] ?? '');
+      // 有 f 的列自己负责转义它拼进去的动态值；没有 f 的列在这里统一转义
+      const v = c.f ? c.f(r) : esc(r[c.k] ?? '');
       return '<td class="' + (c.num ? 'num' : '') + '">' + v + '</td>';
     }).join('') + '</tr>').join('');
   }
@@ -181,10 +198,75 @@ function kpiCard(label, value, unit, cls) {
     '<div class="v num">' + value + (unit ? '<span class="u">' + unit + '</span>' : '') + '</div></div>';
 }
 
+/**
+ * 区块隔离（P1-1 的根因防护）。
+ * 2026-11-30 的实际故障：轮次表把 `toolTop` 当数组 `.map`，抛 TypeError，
+ * 而它在 loadSnapshot 的中段 —— 后面的「工具耗时 / 慢事件 / 告警」代码根本没跑到，
+ * 于是四块永久空白，用户只看到「面板坏了」，看不出坏在哪。
+ * 现在每块各自 try/catch：一块挂了就在页脚写明原因，其余照常出数。
+ */
+const renderErrors = [];
+function block(name, fn) {
+  try {
+    fn();
+  } catch (e) {
+    const msg = name + '：' + ((e && e.message) || String(e));
+    renderErrors.push(msg);
+    if (window.console) console.error('[dsh-perf panel] 渲染失败 → ' + msg);
+    const el = document.getElementById('render-err');
+    if (el) el.innerHTML = '<span class="err">渲染失败 ' + renderErrors.length + ' 处：' + esc(renderErrors.join('；')) + '</span>';
+  }
+}
+
+/**
+ * `recentTurns[].toolTop` 的真实结构是 `{ 工具名: 毫秒 }`（aggregate.js 里
+ * `open.toolTop[call.tool] += ms` 累加出来的对象），**不是数组**。
+ * 这里同时容忍数组形态（老字段 getter 可能给 [{name,ms}]），避免以后又踩一遍。
+ */
+function toolTopText(toolTop) {
+  if (toolTop === null || typeof toolTop !== 'object') return '—';
+  const pairs = Array.isArray(toolTop)
+    ? toolTop.map((x) => [x && x.name, Number(x && x.ms) || 0])
+    : Object.entries(toolTop);
+  const top = pairs.filter((p) => p[0]).sort((a, b) => (Number(b[1]) || 0) - (Number(a[1]) || 0)).slice(0, 3);
+  return top.length ? top.map((p) => esc(p[0]) + ' ' + f(p[1]) + 'ms').join(', ') : '—';
+}
+
+/**
+ * GPU 利用率（P1-2）。host 侧 `withGpuNormalize` 已把引擎的**整数百分比**写进
+ * `gpu_load_pct`（PDH 口径，引擎原始值 `gpu_util` 同为整数百分比）；
+ * `gpu_load` 才是 ×1000 定点。以前读 `gpuUtil` / `gpu` 再除 1000 —— 三个字段一个都不命中，
+ * 于是面板恒显 0.0%（数字看着"正常"，最容易被当真）。
+ * 返回 null 表示这份快照里没有 GPU 数据（面板显示 —— 而不是骗人的 0）。
+ */
+function gpuPct(hw) {
+  if (!hw || typeof hw !== 'object') return null;
+  for (const c of [hw.gpu_load_pct, hw.gpu_util]) {
+    if (c === undefined || c === null) continue;
+    const v = Number(c);
+    if (Number.isFinite(v)) return v;
+  }
+  const fixed = Number(hw.gpu_load);
+  return Number.isFinite(fixed) && fixed > 0 ? fixed / 1000 : null;
+}
+
+/** 时间列：自动/手动两条路径给的时间字段不一样（告警是字符串，慢事件是 epoch 毫秒）。 */
+function timeText(r) {
+  if (typeof r.at === 'number') return new Date(r.at).toLocaleTimeString();
+  if (typeof r.at === 'string' && r.at !== '') return r.at;
+  if (r.ts) return new Date(r.ts).toLocaleTimeString();
+  return '—';
+}
+
 async function loadSnapshot() {
   let s;
   try { s = await api('snapshot', { topN: 12, slowN: 12, turnWindow: 20 }); }
-  catch (e) { $('#hdr-live').innerHTML = '<span class="err">' + e.message + '</span>'; return; }
+  catch (e) { $('#hdr-live').innerHTML = '<span class="err">' + esc(e.message) + '</span>'; return; }
+
+  // 每次整体刷新先清上一轮的错误记录（否则页脚会一直挂着早已修好的旧错）
+  renderErrors.length = 0;
+  const errEl = document.getElementById('render-err');
+  if (errEl) errEl.innerHTML = '';
 
   $('#hdr-ver').textContent = 'v' + (s.version || '?');
   $('#hdr-live').textContent = '采样 ' + f(s.seriesLen) + ' 点 · 运行 ' + f(s.uptimeSec) + 's';
@@ -221,67 +303,76 @@ async function loadSnapshot() {
   charts.forEach((c, i) => sparkline($('#charts').children[i], c.t, c.u, c.points, c.c));
 
   // 轮次
-  const turns = s.recentTurns || [];
-  $('#turn-n').textContent = turns.length;
-  table($('#turn-table'), [
-    { k: 'turn', t: '轮次' },
-    { k: 'session', t: '会话', f: (r) => '<span class="tag">' + (r.session || '') + '</span>' },
-    { k: 'wallMs', t: '墙钟', num: true, f: (r) => f(r.wallMs) + 'ms' },
-    { k: 'toolMs', t: '工具', num: true, f: (r) => f(r.toolMs) + 'ms' },
-    { k: 'modelMs', t: '模型/等待', num: true, f: (r) => f(r.modelMs) + 'ms' },
-    { k: 'toolCalls', t: '工具数', num: true },
-    { k: 'toolTop', t: '最贵工具', f: (r) => (r.toolTop || []).map((x) => x.name + ' ' + f(x.ms) + 'ms').join(', ') },
-  ], turns, { empty: '还没有轮次数据（等一次对话结束）' });
+  block('轮次开销', () => {
+    const turns = s.recentTurns || [];
+    $('#turn-n').textContent = turns.length;
+    table($('#turn-table'), [
+      { k: 'turn', t: '轮次' },
+      { k: 'session', t: '会话', f: (r) => '<span class="tag">' + esc(r.session || '') + '</span>' },
+      { k: 'wallMs', t: '墙钟', num: true, f: (r) => f(r.wallMs) + 'ms' },
+      { k: 'toolMs', t: '工具', num: true, f: (r) => f(r.toolMs) + 'ms' },
+      { k: 'modelMs', t: '模型/等待', num: true, f: (r) => f(r.modelMs) + 'ms' },
+      { k: 'toolCalls', t: '工具数', num: true },
+      { k: 'toolTop', t: '最贵工具', f: (r) => toolTopText(r.toolTop) },
+    ], turns, { empty: '还没有轮次数据（等一次对话结束）' });
+  });
 
   // 工具榜
-  const tools = s.tools || [];
-  $('#tool-n').textContent = tools.length;
-  table($('#tool-table'), [
-    { k: 'name', t: '工具' },
-    { k: 'count', t: '次数', num: true },
-    { k: 'totalMs', t: '合计', num: true, f: (r) => f(r.totalMs ?? r.total) + 'ms' },
-    { k: 'avgMs', t: '均值', num: true, f: (r) => f(r.avgMs ?? r.avg, 1) + 'ms' },
-    { k: 'p50', t: 'p50', num: true, f: (r) => f(r.p50, 1) },
-    { k: 'p90', t: 'p90', num: true, f: (r) => f(r.p90, 1) },
-    { k: 'p99', t: 'p99', num: true, f: (r) => f(r.p99, 1) },
-    { k: 'max', t: 'max', num: true, f: (r) => f(r.max, 1) },
-    { k: 'errors', t: '失败', num: true, f: (r) => (Number(r.errors) ? '<span class="err">' + r.errors + '</span>' : '0') },
-  ], tools, { empty: '还没有工具调用' });
+  block('工具耗时', () => {
+    const tools = s.tools || [];
+    $('#tool-n').textContent = tools.length;
+    table($('#tool-table'), [
+      { k: 'name', t: '工具' },
+      { k: 'count', t: '次数', num: true },
+      { k: 'totalMs', t: '合计', num: true, f: (r) => f(r.totalMs ?? r.total) + 'ms' },
+      { k: 'avgMs', t: '均值', num: true, f: (r) => f(r.avgMs ?? r.avg, 1) + 'ms' },
+      { k: 'p50', t: 'p50', num: true, f: (r) => f(r.p50, 1) },
+      { k: 'p90', t: 'p90', num: true, f: (r) => f(r.p90, 1) },
+      { k: 'p99', t: 'p99', num: true, f: (r) => f(r.p99, 1) },
+      { k: 'max', t: 'max', num: true, f: (r) => f(r.max, 1) },
+      { k: 'errors', t: '失败', num: true, f: (r) => (Number(r.errors) ? '<span class="err">' + r.errors + '</span>' : '0') },
+    ], tools, { empty: '还没有工具调用' });
+  });
 
   // 慢事件
-  const slow = s.slow || [];
-  $('#slow-n').textContent = slow.length;
-  $('#slow-th').textContent = '阈值 ' + f(s.config && s.config.slowToolMs) + 'ms';
-  table($('#slow-table'), [
-    { k: 'tool', t: '工具', f: (r) => r.tool || r.name || '—' },
-    { k: 'ms', t: '耗时', num: true, f: (r) => f(r.ms) + 'ms' },
-    { k: 'session', t: '会话', f: (r) => '<span class="tag">' + (r.session || r.sessionId || '') + '</span>' },
-    { k: 'turn', t: '轮次', num: true },
-    { k: 'step', t: '步', num: true },
-    { k: 'at', t: '时间', f: (r) => r.at || (r.ts ? new Date(r.ts).toLocaleTimeString() : '') },
-  ], slow, { empty: '没有超过阈值的工具调用' });
+  block('慢事件', () => {
+    const slow = s.slow || [];
+    $('#slow-n').textContent = slow.length;
+    $('#slow-th').textContent = '阈值 ' + f(s.config && s.config.slowToolMs) + 'ms';
+    table($('#slow-table'), [
+      { k: 'tool', t: '工具', f: (r) => esc(r.tool || r.name || '—') },
+      { k: 'ms', t: '耗时', num: true, f: (r) => f(r.ms) + 'ms' },
+      { k: 'session', t: '会话', f: (r) => '<span class="tag">' + esc(String(r.session || r.sessionId || '').slice(-8)) + '</span>' },
+      { k: 'turn', t: '轮次', num: true },
+      { k: 'step', t: '步', num: true },
+      { k: 'at', t: '时间', f: (r) => esc(timeText(r)) },
+    ], slow, { empty: '没有超过阈值的工具调用' });
+  });
 
   // 告警
-  const al = (s.alerts && s.alerts.latest) || [];
-  $('#alert-n').textContent = (s.alerts && s.alerts.count) || 0;
-  table($('#alert-table'), [
-    { k: 'at', t: '时间' }, { k: 'kind', t: '类型' }, { k: 'message', t: '内容' },
-  ], al, { empty: '无告警' });
+  block('告警', () => {
+    const al = (s.alerts && s.alerts.latest) || [];
+    $('#alert-n').textContent = (s.alerts && s.alerts.count) || 0;
+    table($('#alert-table'), [
+      { k: 'at', t: '时间' }, { k: 'kind', t: '类型' }, { k: 'message', t: '内容' },
+    ], al, { empty: '无告警' });
+  });
 }
 
 async function loadProcs() {
   let p;
   try { p = await api('procs', { topN: 300 }); }
-  catch (e) { $('#proc-src').innerHTML = '<span class="err">' + e.message + '</span>'; return; }
+  catch (e) { $('#proc-src').innerHTML = '<span class="err">' + esc(e.message) + '</span>'; return; }
   if (!p.ok || !p.available) {
-    $('#proc-src').innerHTML = '<span class="err">引擎不可用：' + (p.error || '未知') + '</span>';
+    $('#proc-src').innerHTML = '<span class="err">引擎不可用：' + esc(p.error || '未知') + '</span>';
     return;
   }
   state.procs = (p.top || []).map((x) => ({ ...x, cpum: x.cpuMilli != null ? x.cpuMilli / 1000 : (Number(x.cpu) || 0) }));
   $('#proc-n').textContent = p.count + ' / ' + state.procs.length + ' 行';
   const age = p.stale ? '<span class="err">快照 ' + f(p.ageMs) + 'ms 前（旧）</span>' : '快照 ' + f(p.ageMs) + 'ms 前';
-  const hw = p.hw ? ' · GPU ' + f((p.hw.gpuUtil || p.hw.gpu || 0) / 1000, 1) + '%' : '';
-  $('#proc-src').innerHTML = '来源 ' + p.source + ' · ' + age + hw;
+  const gpu = gpuPct(p.hw);
+  const hw = p.hw ? ' · GPU ' + (gpu === null ? '—' : f(gpu, 1) + '%') : '';
+  $('#proc-src').innerHTML = '来源 ' + esc(p.source) + ' · ' + age + hw;
   renderProcs();
 }
 

@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Performance probe",
-    "description": "Samples process and host CPU, memory, event-loop latency, handle counts and timer drift, then breaks each turn into tool time plus model/wait time and ranks every tool by p50/p99/max with failure counts. Users read it in a session tab or an optional floating panel; agent tools (perf_snapshot, perf_series, perf_slow, perf_turns, perf_mark) and POST /perf/* return the same numbers.",
+    "description": "Samples process and host CPU, memory, event-loop latency, handle counts and timer drift, then breaks each turn into tool time plus model/wait time and ranks every tool by p50/p99/max with failure counts. The UI is one bottom status bar (ds / main-thread / mem / el p99 / tools / machine / pwr) plus a link to a self-hosted panel; agent tools (perf_*) and GET|POST /perf/* return the same numbers.",
     "detail": "docs/DETAIL.md"
   }
 }

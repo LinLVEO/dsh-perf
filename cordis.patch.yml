@@ -1,10 +1,9 @@
 # dsh-perf 组合包 patch 层：自激活（安装后无需手改 profile）。
 #
-# 跑开销很大的任务前，建议先把 tickMs 压到 1000（默认）并保持重活只在主会话，
-# 保证采样点和操作能对齐；排查完把插件行注掉即可，不留任何配置痕迹。
+# 这里的每个值就是安装后的生效配置；排查完把插件行注掉即可，不留任何配置痕迹。
 - insert:
     - id: perf-probe
-      name: 'dsh-perf'
+      name: '@linlveo/dsh-perf'
       config:
         # 采样间隔（毫秒）。250 以下会自己变成开销源。
         tickMs: 1000
@@ -16,16 +15,24 @@
         maxSamples: 1000
         # JSONL 落盘目录；空串 = 不落盘（默认关，C 盘紧）。
         dir: ''
-        # >0 时事件循环 p99 超阈值打一条宿主日志（30 秒最多一条）。
-        warnElP99Ms: 0
-        # 常驻引擎采样间隔（毫秒）。500 = 25.9MB / 约 2.5% 单核；250 更细但约 5%。
+        # 事件循环 p99 告警阈值（毫秒）：超过就记一条告警，30 秒最多一条；0 = 关。
+        # 常态 p99 在个位到几十毫秒，超过 200ms 基本就是能感觉到的卡。
+        warnElP99Ms: 200
+        # 常驻引擎写快照的间隔（毫秒）。这是配置值，不是实际节奏：
+        # 单轮先扫进程（1~16ms），其余时间花在硬件快照上，实测约 1.2s 一轮，
+        # 自耗约 1.2% 逻辑核。调小这一项不会按比例变快。
         engineIntervalMs: 500
         # 自动日志：任一进程 CPU 或工作集超阈值时自己写 CSV 到 tmp\logs-auto
         # （写之前会检查该 PID 是否正被 perf_trace 记录，是就跳过，避免重复）
-        autoLogEnabled: true
+        # 默认关：只有把这一项改成 true 并重启宿主才生效；
+        # /perf/autolog 的运行时开关只在配置已为 true 时有用。
+        autoLogEnabled: false
+        # 触发阈值：CPU 占一条逻辑处理器的百分比（多线程进程可超 100）。
         autoLogCpuPct: 60
         autoLogMemMb: 2000
         autoLogHoldSec: 5
         autoLogDurationSec: 20
+        # 单个日志文件的体积告警阈值（MB）：只报警，不停止书写。
+        autoLogFileWarnMb: 8
         # tmp\logs-* 保留天数，超期自动删除
         retentionDays: 7
