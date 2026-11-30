@@ -3,6 +3,7 @@
 > 只记四件事：**改了什么 / 验了什么 / 还欠什么 / 怎么退**。
 > 新的块写最上面。结构、命令、端点细则见 `README.md`。
 > 项目定位：DSH 插件 —— 性能侦测台（进程级 + 系统级 + 硬件级 + 场景化 trace 对比）。
+> **历史块里被推翻的结论以最新块为准**（例如早期"端点无鉴权""泄漏疑似 LHM"都已被后续实测推翻）。
 
 ---
 
@@ -45,7 +46,7 @@
 1. **内存仍以约 3 MB/分钟增长**（句柄已经稳了）。嫌疑是 LHM 的托管分配在 NativeAOT 宿主里不被回收；
    试过"每 30 秒强制 GC + 每 5 分钟 Close/Reopen"（新 DLL 已编好放在 `libcs\hwbridge\out\`）——**实测无效**，已回退。
    插件侧 `recycle`（RSS ≥600MB 回收）仍是兜底。
-2. `perfcore.fl` 的改动在 `E:\FLINT-lab`，需同步到 `E:\FLINT_CHAN`（对外仓库以它为准）。
+2. `perfcore.fl` 的改动在本地 FLINT-lab 副本里，对外仓库（FLINT_CHAN）是准绳，两边要一起提交。
 3. 引擎二进制已替换（`engine\perfcore.exe` 33280 B），旧版备份 `perfcore.exe.bak-20261201-泄漏定位前`。
 
 ---
@@ -292,7 +293,7 @@ selftest                   84 passed, 0 failed
 - 下一步：重启验证；不出来就 `purge_revert` → 重启做 A/B（68 个 patch 是为 rc.5 写的）
 
 **完整环境事实、修复清单、回退手册、升级正确顺序**见：
-`C:\Users\20838\Desktop\.dsh-tools\交接-20261129.md`
+`<另一项目的交接文件>`
 
 **不要装 rc.5**：社区已确认它在运行态反复崩溃（未捕获 `fetch ECONNRESET` → `process.exit(1)`）。
 
@@ -448,7 +449,7 @@ node scripts\selftest.mjs                                 → 55 passed, 0 faile
 # ② curl（重启后可用）
 curl -X POST http://127.0.0.1:13273/perf/autolog -H "content-type: application/json" -d "{\"enabled\":false}"
 # ③ 直接建文件（不依赖端点）
-New-Item E:\dsh-plugins\dsh-perf\tmp\auto-log.off
+New-Item <插件目录>\tmp\auto-log.off
 # ④ 永久关：cordis.patch.yml 里 autoLogEnabled: false（要重启）
 ```
 
@@ -591,7 +592,7 @@ scripts/check-update.mjs  1.1 kB   ← 新增
 ### 发布（要用户自己跑，安全密钥 2FA 只认 TTY）
 
 ```powershell
-cd E:\dsh-plugins\dsh-perf
+cd <插件目录>
 npm publish
 ```
 
@@ -657,7 +658,7 @@ npm publish
 
 **根因**：`PROCESS_MEMORY_COUNTERS_EX` 的 `SIZE_T` 在 FLC 里被拆成 `lo/hi` 两个 **32 位 int** 槽，`lo` 按**有符号**解释 —— 进程内存一过 2 GB 就变负。
 
-**修法**（`E:\FLINT-lab\apps\perfcore.fl`）：
+**修法**（`apps/perfcore.fl`，FLINT_CHAN 仓库）：
 
 ```flc
 int mem_kb(int lo, int hi) {
@@ -792,7 +793,7 @@ int mem_kb(int lo, int hi) {
 
 | # | 改了什么 | 为什么 / 验证 |
 |---|---|---|
-| 1 | **`engine\gpu_watch.exe`（14.8 KB，FLINT_CHAN 写）替代 `gpuprobe.exe`（10 MB C#）**，源码 `E:\FLINT-lab\apps\gpu_watch.fl` | 零运行时依赖；`{"load":14,"live":4,"total":100}` 同刻 typeperf `14.7%` |
+| 1 | **`engine\gpu_watch.exe`（14.8 KB，FLINT_CHAN 写）替代 `gpuprobe.exe`（10 MB C#）**，源码 `<FLINT-lab>\apps\gpu_watch.fl` | 零运行时依赖；`{"load":14,"live":4,"total":100}` 同刻 typeperf `14.7%` |
 | 2 | **推翻老记录：`PdhGetFormattedCounterArrayA` 其实能用** | 真因是①第一步传了 `&buf` ②第二步又传了 `&buf`（多一层间接）；改对后 `rc=0`、355→筛 3D 后 100 项 |
 | 3 | **FLC 的指针是字节步进**（`int* +1` = 1 字节，不是 4 也不是 8） | `apps\abi_probe.fl` 实测；PDH 项固定 24 B、`double` 在项内 +16 B |
 | 4 | 探针改文件开关（FLC 的 main 不吃 argv） | `tmp\gpu-watch.flag` + `tmp\gpu-interval-ms.txt`；`host.js` 的 `ensureGpuProbe` 已改 |
@@ -878,7 +879,7 @@ gpuprobe：--once 16/15/14% ；同刻 typeperf 14.8% ；loop 自耗 0~16ms/轮
 
 | # | 改了什么 | 为什么 | 验证 |
 |---|---|---|---|
-| 1 | **引擎路径全部改成「从 exe 位置推导」**（`GetModuleFileNameA` + `..\\tmp\\`） | 原来 6 处硬编码 `E:\dsh-plugins\...`，换机/换目录直接不可用 | 整套复制到临时目录，**从 `C:\` 启动**，快照正确落到 `<exe>\..\tmp\`（18.1KB） |
+| 1 | **引擎路径全部改成「从 exe 位置推导」**（`GetModuleFileNameA` + `..\\tmp\\`） | 原来 6 处硬编码 `<插件目录>\...`，换机/换目录直接不可用 | 整套复制到临时目录，**从 `C:\` 启动**，快照正确落到 `<exe>\..\tmp\`（18.1KB） |
 | 2 | **GPU 显存读数改成跨机器自适应**（三级回退 + 每级试读验证） | 原来写死 `luid_0x0000FAB2`（本机显卡标识） | 无配置时靠回退链拿到 636MB；有配置 535MB；插件内实跑 539MB |
 | 3 | **host.js 首次启动用 typeperf 探测 GPU 计数器路径**，写 `tmp\gpu-counter.txt` | PDH 的「展开实例名」函数在部分系统上崩溃，不能靠它 | 重启后实测自动写入 `\GPU Adapter Memory(luid_...)\Dedicated Usage`，显存立即有数 |
 | 4 | **进程名 ANSI(GBK) → UTF-8 转码** | 截图里 `DSH-主目录启动器.exe` 显示成乱码；纯英文名正常 → 是编码不是字体 | 转码后中文名正确（1/182 个非 ASCII 名） |
@@ -907,7 +908,7 @@ gpuprobe：--once 16/15/14% ；同刻 typeperf 14.8% ；loop 自耗 0~16ms/轮
 1. **GPU 利用率**（唯一功能性缺口）：PDH 的 `PdhGetFormattedCounterArray` / `PdhExpandWildcardPath` 在**这台机器**上必崩（PowerShell 同样 0xC0000005），只有单值版可用；单值版需要 355 个实例路径 ⇒ 需改走 **ADL**（`atiadlxx.dll` 已确认存在 2MB，`ADL2_OverdriveN_PerformanceStatus_Get` 可拿 GPU 活动百分比 + 风扇 + 频率）。
 2. **发布**：`npm pack` 验证包内容（`files` 已含 `engine/` 三个文件）、写安装说明、说明「仅 Windows x64」。
 3. **跨机器实测**：路径解耦与回退链逻辑正确且在隔离目录验证过，但**没有第二台机器**跑过真实换机场景 —— 这点不能声称已验证。
-4. **兜底日志归档**：`E:\dsh-logs\操作日志\写入失败-兜底.log` 2.5MB（沙箱拒绝期间的原文副本），重启后已停止增长，可改名归档。
+4. **兜底日志归档**：`<另一项目的操作日志>\写入失败-兜底.log` 2.5MB（沙箱拒绝期间的原文副本），重启后已停止增长，可改名归档。
 5. 前端「全机%」列尚未落到代码（当前只有单核口径 + 列头说明），要加就改 `PROC_COLUMNS`。
 
 ### 同时修的别人的插件（dsh-op-log）
@@ -916,7 +917,7 @@ DSH 里有两套「权限」，混了会误判：
 - **approval policy**（会话级）：危险操作要不要问 → 你一直是「完全权限」
 - **sandbox policy**（profile 级）：插件经 `ctx.fs` 写哪些目录 → 默认 `workspace-write`
 
-op-log 走后者，写 `E:\dsh-logs\`（工作区外）被拒 → `FS_SANDBOX_DENIED`，全部退兜底。修法：给它两处 `writeText` 显式传 `{ mode: 'danger-full-access' }`（第五参就是 per-call policy）。
+op-log 走后者，写工作区之外的日志目录被拒 → `FS_SANDBOX_DENIED`，全部退兜底。修法：给它两处 `writeText` 显式传 `{ mode: 'danger-full-access' }`（第五参就是 per-call policy）。
 备份：`dsh-op-log\host.js.bak-perms-20261127-200737`。
 **重启后实测恢复**：`writeFailures=0 / writable=true / degraded=false`，正常日志 20:10:05 在写。
 
@@ -930,12 +931,12 @@ op-log 走后者，写 `E:\dsh-logs\`（工作区外）被拒 → `FS_SANDBOX_DE
 | 日志目录 | 删 `tmp\logs-manual` / `tmp\logs-auto` |
 | GPU 显存读取 | 删 `tmp\gpu-counter.txt`（会走回退链）或把 `gpu_init` 注释掉 |
 | op-log 补丁 | 用 `.bak-perms-20261127-200737` 覆盖回去 |
-| 引擎源码 | `E:\FLINT-lab\apps\perfcore.fl`（`hlc.exe` 可重编，产物 29KB） |
+| 引擎源码 | `apps/perfcore.fl`（FLINT_CHAN 仓库，`hlc.exe` 可重编） |
 
 ### 文件地图
 
 ```
-E:\dsh-plugins\dsh-perf\
+<插件目录>\
   host.js                 Host 半：采集聚合 + /perf/* 端点 + 9 个工具 + 自动日志
   lib\client.js           前端（全 ASCII）
   lib\collector.js        进程内指标（事件循环/CPU/内存/句柄）

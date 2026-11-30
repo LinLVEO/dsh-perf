@@ -8,7 +8,7 @@
 # 用法：
 #   powershell -NoProfile -ExecutionPolicy Bypass -File 诊断.ps1
 #   powershell -NoProfile -ExecutionPolicy Bypass -File 诊断.ps1 -Port 7909
-#   powershell -NoProfile -ExecutionPolicy Bypass -File 诊断.ps1 -PluginDir "E:\dsh-plugins\dsh-perf"
+#   powershell -NoProfile -ExecutionPolicy Bypass -File diagnose.ps1 -PluginDir "<插件目录>"
 #
 # 退出码：0 = 环境满足；1 = 有阻断项；2 = 有警告但可用
 # ============================================================
